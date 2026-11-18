@@ -76,11 +76,35 @@ int main(void) {
 }
 `;
 
+const cppExample = `#include <iostream>
+#include <vector>
+
+int main() {
+    std::cout << "Hello from WebAssembly with C++!" << std::endl;
+    std::vector<int> numbers = {1, 2, 3, 4, 5};
+    for (int n : numbers) {
+        std::cout << n << " squared is " << (n * n) << std::endl;
+    }
+    return 0;
+}
+`;
+
+const pythonExample = `def main():
+    print("Hello from WebAssembly with Python!")
+    for i in range(1, 6):
+        print(f"{i} squared is {i * i}")
+
+if __name__ == "__main__":
+    main()
+`;
+
 export async function mockLanguages(): Promise<Language[]> {
   return [
     { id: 'go', label: 'Go', monacoId: 'go', fileName: 'main.go', example: goExample },
     { id: 'rust', label: 'Rust', monacoId: 'rust', fileName: 'main.rs', example: rustExample },
     { id: 'c', label: 'C', monacoId: 'c', fileName: 'main.c', example: cExample },
+    { id: 'cpp', label: 'C++', monacoId: 'cpp', fileName: 'main.cpp', example: cppExample },
+    { id: 'python', label: 'Python', monacoId: 'python', fileName: 'main.py', example: pythonExample },
   ];
 }
 

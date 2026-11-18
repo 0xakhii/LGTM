@@ -158,6 +158,10 @@ export default function App() {
           onCancel={() => abortRef.current?.abort()}
         />
       </main>
+
+      <footer className="footer">
+        LGTM by <a href="https://profile.intra.42.fr/users/ojamal" target="_blank">ojamal</a>
+      </footer>
     </div>
   );
 }
