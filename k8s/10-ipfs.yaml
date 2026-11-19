@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ipfs
+  namespace: lgtm
+spec:
+  serviceName: ipfs
+  replicas: 1
+  selector:
+    matchLabels: { app: ipfs }
+  template:
+    metadata:
+      labels: { app: ipfs }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: ipfs
+          image: ipfs/kubo:v0.32.1
+          ports:
+            - { name: swarm,   containerPort: 4001 }
+            - { name: api,     containerPort: 5001 }
+            - { name: gateway, containerPort: 8080 }
+          volumeMounts:
+            - { name: data, mountPath: /data/ipfs }
+          readinessProbe:
+            tcpSocket: { port: 8080 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+# Cluster-internal only: the RPC API (5001) is unauthenticated, never expose it via Ingress.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ipfs
+  namespace: lgtm
+spec:
+  selector: { app: ipfs }
+  ports:
+    - { name: api,     port: 5001, targetPort: 5001 }
+    - { name: gateway, port: 8080, targetPort: 8080 }

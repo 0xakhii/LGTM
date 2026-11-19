@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	// "github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"github.com/tetratelabs/wazero/sys"
@@ -1193,8 +1193,8 @@ func main() {
 	router := gin.Default()
 	router.Use(otelgin.Middleware("lgtm-backend"))
 
+	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	router.GET("/api/languages", getLanguages)
 	router.POST("/api/run", runUserCode)
-
 	router.Run(":8080")
 }
