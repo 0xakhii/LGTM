@@ -34,6 +34,7 @@ function Timeline({ t }: { t: Timings }) {
   if (t.compileMs !== null) parts.push({ key: 'compile', label: 'Compile', ms: t.compileMs });
   parts.push({ key: 'run', label: 'Execute', ms: t.runMs });
   if (t.ipfsMs > 0) parts.push({ key: 'ipfs', label: 'IPFS upload', ms: t.ipfsMs });
+  if (t.propagationMs && t.propagationMs > 0) parts.push({ key: 'propagate', label: 'Network propagation', ms: t.propagationMs });
   const visible = parts.filter((p) => p.ms > 0 || p.key === 'run');
   const total = visible.reduce((s, p) => s + p.ms, 0);
 
@@ -62,7 +63,8 @@ function Timeline({ t }: { t: Timings }) {
 }
 
 function ShareCard({ cid }: { cid: string }) {
-  const url = `${IPFS_GATEWAY}/ipfs/${cid}`;
+  const url = `http://localhost:5173/ipfs/${cid}`;
+  const publicUrl = `https://ipfs.io/ipfs/${cid}`;
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     if (await copyText(url)) {
@@ -74,12 +76,19 @@ function ShareCard({ cid }: { cid: string }) {
     <section className="share" aria-label="Share">
       <div>
         <h3>Share this run</h3>
-        <p className="muted">A folder with your source code and its output, stored on IPFS.</p>
+        <p className="muted">A directory with your source code and its output, stored on IPFS.</p>
         <a className="mono url" href={url} target="_blank" rel="noreferrer">{url}</a>
+        <div style={{ marginTop: '6px', fontSize: '12px' }}>
+          <span className="muted">Public gateway: </span>
+          <a className="mono" href={publicUrl} target="_blank" rel="noreferrer" style={{ color: 'var(--muted)', textDecoration: 'underline' }}>
+            ipfs.io/ipfs/{cid}
+          </a>
+        </div>
       </div>
       <div className="actions">
         <button className="ghost" onClick={copy}>{copied ? 'Copied' : 'Copy link'}</button>
-        <a className="ghost" href={url} target="_blank" rel="noreferrer">Open</a>
+        <a className="ghost" href={url} target="_blank" rel="noreferrer">Open local</a>
+        <a className="ghost" href={publicUrl} target="_blank" rel="noreferrer">Open public</a>
       </div>
     </section>
   );
@@ -180,6 +189,7 @@ export default function ResultPanel({ status, result, networkError, elapsedMs, o
                 <Timeline t={result.timings} />
                 <dl className="ids">
                   {result.codeHash && (<><dt>Code hash</dt><dd className="mono">{result.codeHash}</dd></>)}
+                  {result.cid && (<><dt>IPFS CID</dt><dd className="mono">{result.cid}</dd></>)}
                   {result.traceId && (<><dt>Trace ID</dt><dd className="mono">{result.traceId}</dd></>)}
                 </dl>
                 {result.traceId && (

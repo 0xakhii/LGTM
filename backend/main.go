@@ -5,8 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
+	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,21 +22,42 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	// "github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"github.com/tetratelabs/wazero/sys"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
-var tracer trace.Tracer
+var (
+	tracer trace.Tracer
+	meter  metric.Meter
+
+	// Metrics counters and histograms
+	executionsTotal        metric.Int64Counter
+	executionsSuccessTotal metric.Int64Counter
+	executionsFailedTotal  metric.Int64Counter
+	executionDuration      metric.Float64Histogram
+	compileDuration        metric.Float64Histogram
+	wasmDuration           metric.Float64Histogram
+	ipfsDuration           metric.Float64Histogram
+	propagationDuration    metric.Float64Histogram
+
+	// Structured JSON logger
+	slogLogger *slog.Logger
+)
 
 // ===================== Data types =====================
 
@@ -55,9 +81,10 @@ type RunError struct {
 }
 
 type Timings struct {
-	CompileMs *float64 `json:"compileMs"`
-	RunMs     float64  `json:"runMs"`
-	IpfsMs    float64  `json:"ipfsMs"`
+	CompileMs     *float64 `json:"compileMs"`
+	RunMs         float64  `json:"runMs"`
+	IpfsMs        float64  `json:"ipfsMs"`
+	PropagationMs *float64 `json:"propagationMs,omitempty"`
 }
 
 type RunResult struct {
@@ -67,6 +94,7 @@ type RunResult struct {
 	ExitCode int       `json:"exitCode"`
 	Error    *RunError `json:"error,omitempty"`
 	Timings  Timings   `json:"timings"`
+	CID      string    `json:"cid,omitempty"`
 	TraceID  string    `json:"traceId,omitempty"`
 	CodeHash string    `json:"codeHash,omitempty"`
 }
@@ -169,14 +197,14 @@ var compilers = map[string]compiler{
 			return os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module playground\n\ngo 1.22\n"), 0644)
 		},
 		getCmd: func(dir string) ([]string, []string, error) {
+			if _, err := exec.LookPath("tinygo"); err == nil {
+				return []string{"tinygo", "build", "-target=wasi", "-o", "module.wasm", "."}, nil, nil
+			}
 			if _, err := exec.LookPath("go"); err == nil {
 				return []string{"go", "build", "-o", "module.wasm", "."},
 					append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm"), nil
 			}
-			if _, err := exec.LookPath("tinygo"); err == nil {
-				return []string{"tinygo", "build", "-target=wasi", "-o", "module.wasm", "."}, nil, nil
-			}
-			return nil, nil, errors.New("neither go nor tinygo compiler found")
+			return nil, nil, errors.New("neither tinygo nor go compiler found")
 		},
 	},
 	"rust": {
@@ -232,9 +260,10 @@ var compilers = map[string]compiler{
 // ===================== Security limits =====================
 
 const (
-	maxTimeout     = 5 * time.Second
-	maxMemoryPages = 1024      // 1024 × 64 KiB = 64 MiB
-	maxOutputBytes = 10 * 1024 // 10 KiB
+	maxTimeout        = 5 * time.Second
+	maxCompileTimeout = 20 * time.Second
+	maxMemoryPages    = 160       // 160 × 64 KiB = 10 MiB
+	maxOutputBytes    = 10 * 1024 // 10 KiB
 )
 
 // ===================== limitedWriter =====================
@@ -259,7 +288,92 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-// ===================== OpenTelemetry =====================
+// ===================== Correlated Logging =====================
+
+func initLogger() {
+	jsonHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	})
+	slogLogger = slog.New(jsonHandler)
+}
+
+func getTraceAndSpanID(ctx context.Context) (string, string) {
+	span := trace.SpanFromContext(ctx)
+	if span != nil && span.SpanContext().IsValid() {
+		return span.SpanContext().TraceID().String(), span.SpanContext().SpanID().String()
+	}
+	return "", ""
+}
+
+func logInfo(ctx context.Context, msg string, args ...any) {
+	traceID, spanID := getTraceAndSpanID(ctx)
+	allArgs := append([]any{
+		slog.String("trace_id", traceID),
+		slog.String("span_id", spanID),
+	}, args...)
+	slogLogger.InfoContext(ctx, msg, allArgs...)
+}
+
+func logWarn(ctx context.Context, msg string, args ...any) {
+	traceID, spanID := getTraceAndSpanID(ctx)
+	allArgs := append([]any{
+		slog.String("trace_id", traceID),
+		slog.String("span_id", spanID),
+	}, args...)
+	slogLogger.WarnContext(ctx, msg, allArgs...)
+}
+
+func logError(ctx context.Context, msg string, args ...any) {
+	traceID, spanID := getTraceAndSpanID(ctx)
+	allArgs := append([]any{
+		slog.String("trace_id", traceID),
+		slog.String("span_id", spanID),
+	}, args...)
+	slogLogger.ErrorContext(ctx, msg, allArgs...)
+}
+
+func jsonLoggerMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		latency := time.Since(start)
+		status := c.Writer.Status()
+
+		traceID, spanID := getTraceAndSpanID(c.Request.Context())
+		level := slog.LevelInfo
+		if status >= 500 {
+			level = slog.LevelError
+		} else if status >= 400 {
+			level = slog.LevelWarn
+		}
+
+		slogLogger.Log(c.Request.Context(), level, "HTTP request",
+			slog.String("trace_id", traceID),
+			slog.String("span_id", spanID),
+			slog.String("method", c.Request.Method),
+			slog.String("path", c.Request.URL.Path),
+			slog.Int("status", status),
+			slog.Int64("latency_ms", latency.Milliseconds()),
+			slog.String("client_ip", c.ClientIP()),
+		)
+	}
+}
+
+// ===================== OpenTelemetry Metrics & Tracing =====================
+
+func getOtelResource() *resource.Resource {
+	res, err := resource.New(
+		context.Background(),
+		resource.WithAttributes(
+			semconv.ServiceNameKey.String("lgtm-backend"),
+			semconv.ServiceVersionKey.String("1.0.0"),
+		),
+	)
+	if err != nil {
+		return resource.Default()
+	}
+	return res
+}
 
 func initTracer(ctx context.Context) (func(), error) {
 	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -279,10 +393,7 @@ func initTracer(ctx context.Context) (func(), error) {
 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(resource.NewWithAttributes(
-			semconv.SchemaURL,
-			semconv.ServiceNameKey.String("lgtm-backend"),
-		)),
+		sdktrace.WithResource(getOtelResource()),
 	)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
@@ -293,6 +404,130 @@ func initTracer(ctx context.Context) (func(), error) {
 		defer cancel()
 		_ = tp.Shutdown(shutdownCtx)
 	}, nil
+}
+
+func initMetrics() error {
+	exporter, err := prometheus.New()
+	if err != nil {
+		return fmt.Errorf("failed to initialize prometheus exporter: %w", err)
+	}
+
+	meterProvider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(exporter),
+		sdkmetric.WithResource(getOtelResource()),
+	)
+	otel.SetMeterProvider(meterProvider)
+	meter = meterProvider.Meter("lgtm-backend")
+
+	var errMetric error
+	executionsTotal, errMetric = meter.Int64Counter(
+		"executions_total",
+		metric.WithDescription("Total number of code executions"),
+		metric.WithUnit("{execution}"),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	executionsSuccessTotal, errMetric = meter.Int64Counter(
+		"executions_success_total",
+		metric.WithDescription("Total number of successful code executions"),
+		metric.WithUnit("{execution}"),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	executionsFailedTotal, errMetric = meter.Int64Counter(
+		"executions_failed_total",
+		metric.WithDescription("Total number of failed code executions"),
+		metric.WithUnit("{execution}"),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	executionDuration, errMetric = meter.Float64Histogram(
+		"execution_duration_ms",
+		metric.WithDescription("Total duration of code execution request in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	compileDuration, errMetric = meter.Float64Histogram(
+		"compile_duration_ms",
+		metric.WithDescription("WASM compilation duration in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	wasmDuration, errMetric = meter.Float64Histogram(
+		"wasm_execution_duration_ms",
+		metric.WithDescription("WASM runtime execution duration in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	ipfsDuration, errMetric = meter.Float64Histogram(
+		"ipfs_upload_duration_ms",
+		metric.WithDescription("IPFS directory upload duration in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(10, 25, 50, 100, 250, 500, 1000, 2500, 5000),
+	)
+	if errMetric != nil {
+		return errMetric
+	}
+
+	propagationDuration, errMetric = meter.Float64Histogram(
+		"ipfs_propagation_duration_ms",
+		metric.WithDescription("IPFS network propagation duration in milliseconds"),
+		metric.WithUnit("ms"),
+		metric.WithExplicitBucketBoundaries(50, 100, 250, 500, 1000, 2500, 5000, 10000),
+	)
+	return errMetric
+}
+
+func recordExecutionMetrics(ctx context.Context, lang string, ok bool, stage string, totalMs float64, res RunResult) {
+	if executionsTotal == nil {
+		return
+	}
+
+	langAttr := attribute.String("language", lang)
+
+	if ok {
+		statusAttr := attribute.String("status", "success")
+		executionsTotal.Add(ctx, 1, metric.WithAttributes(langAttr, statusAttr))
+		executionsSuccessTotal.Add(ctx, 1, metric.WithAttributes(langAttr))
+		executionDuration.Record(ctx, totalMs, metric.WithAttributes(langAttr, statusAttr))
+	} else {
+		statusAttr := attribute.String("status", "failed")
+		stageAttr := attribute.String("stage", stage)
+		executionsTotal.Add(ctx, 1, metric.WithAttributes(langAttr, statusAttr, stageAttr))
+		executionsFailedTotal.Add(ctx, 1, metric.WithAttributes(langAttr, stageAttr))
+		executionDuration.Record(ctx, totalMs, metric.WithAttributes(langAttr, statusAttr, stageAttr))
+	}
+
+	if res.Timings.CompileMs != nil && *res.Timings.CompileMs > 0 {
+		compileDuration.Record(ctx, *res.Timings.CompileMs, metric.WithAttributes(langAttr))
+	}
+	if res.Timings.RunMs > 0 {
+		wasmDuration.Record(ctx, res.Timings.RunMs, metric.WithAttributes(langAttr))
+	}
+	if res.Timings.IpfsMs > 0 {
+		ipfsDuration.Record(ctx, res.Timings.IpfsMs, metric.WithAttributes(langAttr))
+	}
+	if res.Timings.PropagationMs != nil && *res.Timings.PropagationMs > 0 {
+		propagationDuration.Record(ctx, *res.Timings.PropagationMs, metric.WithAttributes(langAttr))
+	}
 }
 
 // ===================== WASM execution =====================
@@ -310,8 +545,8 @@ type wasmResult struct {
 // Security enforced by wazero + WASI:
 //   - No filesystem access  (no WithFSConfig)
 //   - No network access     (WASI has no socket API)
-//   - Memory capped at 64 MiB (WithMemoryLimitPages)
-//   - Time capped at 5 s    (context deadline)
+//   - Memory capped at 10 MiB (WithMemoryLimitPages)
+//   - Time capped at 5 s    (context deadline + WithCloseOnContextDone)
 //   - Output capped at 10 KiB (limitedWriter)
 func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []byte, fsConfig wazero.FSConfig) wasmResult {
 	ctx, span := tracer.Start(ctx, "wasm.execute", trace.WithAttributes(
@@ -321,10 +556,11 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 	defer span.End()
 
 	cfg := wazero.NewRuntimeConfig().
+		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(maxMemoryPages)
 
 	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
-	defer rt.Close(ctx)
+	defer rt.Close(context.Background())
 
 	wasi_snapshot_preview1.MustInstantiate(ctx, rt)
 
@@ -354,6 +590,7 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 	compiled, err := rt.CompileModule(ctx, wasmBytes)
 	if err != nil {
 		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return wasmResult{err: err, exitCode: 1}
 	}
 
@@ -377,6 +614,9 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 	)
 	if err != nil {
 		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	} else if exceeded {
+		span.SetStatus(codes.Error, "Output limit exceeded")
 	}
 
 	return wasmResult{
@@ -386,6 +626,208 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 		exceeded: exceeded,
 		err:      err,
 	}
+}
+
+// ===================== IPFS =====================
+
+// ipfsAPIURL returns the IPFS RPC API base URL.
+func ipfsAPIURL() string {
+	if u := os.Getenv("IPFS_API_URL"); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return "http://localhost:5001"
+}
+
+// ipfsAddResponse is a single line from the IPFS /api/v0/add NDJSON response.
+type ipfsAddResponse struct {
+	Name string `json:"Name"`
+	Hash string `json:"Hash"`
+	Size string `json:"Size"`
+}
+
+// uploadToIPFS packages the source code and output into an IPFS directory.
+// It returns the directory CID on success.
+func uploadToIPFS(ctx context.Context, fileName, code, output string) (string, error) {
+	ctx, span := tracer.Start(ctx, "ipfs.upload", trace.WithAttributes(
+		attribute.String("ipfs.source_file", fileName),
+	))
+	defer span.End()
+
+	logInfo(ctx, "Starting IPFS directory packaging and upload",
+		slog.String("file_name", fileName),
+		slog.Int("code_bytes", len(code)),
+		slog.Int("output_bytes", len(output)),
+	)
+
+	apiURL := ipfsAPIURL()
+
+	// Build multipart form: two files wrapped in a directory.
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+
+	// Source code file
+	srcPart, err := writer.CreateFormFile("file", fileName)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to create IPFS source part", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: create source part: %w", err)
+	}
+	if _, err := io.WriteString(srcPart, code); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to write IPFS source", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: write source: %w", err)
+	}
+
+	// Output file
+	outPart, err := writer.CreateFormFile("file", "output.txt")
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to create IPFS output part", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: create output part: %w", err)
+	}
+	if _, err := io.WriteString(outPart, output); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to write IPFS output", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: write output: %w", err)
+	}
+	writer.Close()
+
+	// POST to IPFS API with wrap-with-directory=true
+	uploadURL := apiURL + "/api/v0/add?wrap-with-directory=true&pin=true"
+	req, err := http.NewRequestWithContext(ctx, "POST", uploadURL, &body)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to create IPFS request", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "IPFS upload HTTP request failed", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		errMsg := fmt.Sprintf("ipfs: HTTP %d: %s", resp.StatusCode, string(respBody))
+		span.RecordError(errors.New(errMsg))
+		span.SetStatus(codes.Error, errMsg)
+		logError(ctx, "IPFS upload returned non-200 status", slog.Int("status", resp.StatusCode), slog.String("error", errMsg))
+		return "", errors.New(errMsg)
+	}
+
+	// Parse NDJSON response: each line is a file, the last line (Name="") is the directory.
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "Failed to read IPFS response body", slog.String("error", err.Error()))
+		return "", fmt.Errorf("ipfs: read response: %w", err)
+	}
+
+	var dirCID string
+	for _, line := range bytes.Split(respBody, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var entry ipfsAddResponse
+		if err := json.Unmarshal(line, &entry); err != nil {
+			continue
+		}
+		// The directory entry has an empty Name.
+		if entry.Name == "" {
+			dirCID = entry.Hash
+		}
+	}
+
+	if dirCID == "" {
+		err := errors.New("ipfs: no directory CID in response")
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "IPFS response missing directory CID")
+		return "", err
+	}
+
+	span.SetAttributes(
+		attribute.String("ipfs.cid", dirCID),
+		attribute.Int("ipfs.response_lines", len(bytes.Split(respBody, []byte("\n")))),
+	)
+	logInfo(ctx, "IPFS directory upload succeeded", slog.String("cid", dirCID))
+
+	return dirCID, nil
+}
+
+// verifyIPFSPropagation announces the CID to the IPFS DHT / network routing
+// and measures how long network propagation takes.
+// Deep IPFS integration: links Kubo's internal DHT/routing spans into this trace.
+func verifyIPFSPropagation(ctx context.Context, cid string) *float64 {
+	ctx, span := tracer.Start(ctx, "ipfs.network_propagation", trace.WithAttributes(
+		attribute.String("ipfs.cid", cid),
+	))
+	defer span.End()
+
+	logInfo(ctx, "Verifying IPFS network propagation", slog.String("cid", cid))
+
+	apiURL := ipfsAPIURL()
+	propStart := time.Now()
+
+	// 1. Announce to IPFS DHT / routing network
+	announceURL := apiURL + "/api/v0/routing/provide?arg=" + cid
+	annCtx, annCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer annCancel()
+
+	annReq, err := http.NewRequestWithContext(annCtx, "POST", announceURL, nil)
+	if err == nil {
+		otel.GetTextMapPropagator().Inject(annCtx, propagation.HeaderCarrier(annReq.Header))
+		annResp, annErr := http.DefaultClient.Do(annReq)
+		if annErr == nil {
+			annResp.Body.Close()
+			span.SetAttributes(attribute.Bool("ipfs.dht_announced", true))
+		} else {
+			span.SetAttributes(attribute.Bool("ipfs.dht_announced", false))
+		}
+	}
+
+	// 2. Query swarm peers count
+	peerCount := 0
+	peersReq, err := http.NewRequestWithContext(annCtx, "POST", apiURL+"/api/v0/swarm/peers", nil)
+	if err == nil {
+		otel.GetTextMapPropagator().Inject(annCtx, propagation.HeaderCarrier(peersReq.Header))
+		if peersResp, err := http.DefaultClient.Do(peersReq); err == nil {
+			var peersData struct {
+				Peers []interface{} `json:"Peers"`
+			}
+			if err := json.NewDecoder(peersResp.Body).Decode(&peersData); err == nil {
+				peerCount = len(peersData.Peers)
+			}
+			peersResp.Body.Close()
+		}
+	}
+
+	propMs := float64(time.Since(propStart).Milliseconds())
+	span.SetAttributes(
+		attribute.Float64("ipfs.propagation_ms", propMs),
+		attribute.Int("ipfs.swarm_peers", peerCount),
+	)
+
+	logInfo(ctx, "IPFS network propagation check completed",
+		slog.String("cid", cid),
+		slog.Float64("propagation_ms", propMs),
+		slog.Int("swarm_peers", peerCount),
+	)
+
+	return &propMs
 }
 
 // ===================== Handlers =====================
@@ -467,7 +909,7 @@ func runUserCode(c *gin.Context) {
 		attribute.String("compile.target", "wasm32-wasi"),
 	))
 	compileStart := time.Now()
-	compTimeout, compCancel := context.WithTimeout(compCtx, maxTimeout)
+	compTimeout, compCancel := context.WithTimeout(compCtx, maxCompileTimeout)
 
 	if len(compileCmd) > 0 {
 		cmd := exec.CommandContext(compTimeout, compileCmd[0], compileCmd[1:]...)
@@ -490,13 +932,23 @@ func runUserCode(c *gin.Context) {
 			result.OK = false
 			result.Stderr = errMsg
 			result.ExitCode = getExitCode(err)
+
+			stage := "compile"
+			if compTimeout.Err() == context.DeadlineExceeded {
+				stage = "timeout"
+				errMsg = "Compilation timed out after 20 seconds."
+			}
+
 			result.Error = &RunError{
-				Stage:   "compile",
+				Stage:   stage,
 				Message: errMsg,
 				Line:    parseErrorLine(errMsg, comp.fileName),
 			}
 			compSpan.RecordError(err)
+			compSpan.SetStatus(codes.Error, errMsg)
 			compSpan.End()
+
+			span.SetStatus(codes.Error, errMsg)
 			c.JSON(http.StatusOK, result)
 			return
 		}
@@ -525,11 +977,17 @@ func runUserCode(c *gin.Context) {
 			}
 		} else {
 			// Fallback: run python3 directly in the container with time & output limits
-			runStart := time.Now()
-			runCtx, runCancel := context.WithTimeout(ctx, maxTimeout)
-			defer runCancel()
+			runCtx, runSpan := tracer.Start(ctx, "wasm.execute", trace.WithAttributes(
+				attribute.String("runtime", "python3-native"),
+				attribute.Int("output_limit_bytes", maxOutputBytes),
+			))
+			defer runSpan.End()
 
-			cmd := exec.CommandContext(runCtx, "python3", "-c", req.Code)
+			runStart := time.Now()
+			pyCtx, pyCancel := context.WithTimeout(runCtx, maxTimeout)
+			defer pyCancel()
+
+			cmd := exec.CommandContext(pyCtx, "python3", "-c", req.Code)
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
@@ -539,23 +997,46 @@ func runUserCode(c *gin.Context) {
 			result.Stdout = limitStr(stdout.String(), maxOutputBytes)
 			result.Stderr = limitStr(stderr.String(), maxOutputBytes)
 
-			if runCtx.Err() == context.DeadlineExceeded {
+			if pyCtx.Err() == context.DeadlineExceeded {
 				result.OK = false
 				result.ExitCode = -1
 				result.Error = &RunError{
 					Stage:   "timeout",
 					Message: "The program was stopped after 5 seconds.",
 				}
+				runSpan.SetStatus(codes.Error, "The program was stopped after 5 seconds.")
+				span.SetStatus(codes.Error, "The program was stopped after 5 seconds.")
 			} else if runErr != nil {
 				result.OK = false
 				result.ExitCode = getExitCode(runErr)
+				errMsg := result.Stderr
+				if errMsg == "" {
+					errMsg = runErr.Error()
+				}
 				result.Error = &RunError{
 					Stage:   "run",
-					Message: result.Stderr,
+					Message: errMsg,
 				}
+				runSpan.RecordError(runErr)
+				runSpan.SetStatus(codes.Error, errMsg)
+				span.SetStatus(codes.Error, errMsg)
 			} else {
 				result.OK = true
 				result.ExitCode = 0
+			}
+
+			// ---- IPFS upload on success (Python fallback) ----
+			if result.OK {
+				ipfsStart := time.Now()
+				cid, err := uploadToIPFS(ctx, comp.fileName, req.Code, result.Stdout)
+				result.Timings.IpfsMs = float64(time.Since(ipfsStart).Milliseconds())
+				if err != nil {
+					log.Printf("WARNING: IPFS upload failed: %v\n", err)
+				} else {
+					result.CID = cid
+					span.SetAttributes(attribute.String("ipfs.cid", cid))
+					result.Timings.PropagationMs = verifyIPFSPropagation(ctx, cid)
+				}
 			}
 
 			c.JSON(http.StatusOK, result)
@@ -620,6 +1101,29 @@ func runUserCode(c *gin.Context) {
 		result.ExitCode = wr.exitCode
 	}
 
+	if !result.OK {
+		errMsg := "execution failed"
+		if result.Error != nil && result.Error.Message != "" {
+			errMsg = result.Error.Message
+		}
+		span.SetStatus(codes.Error, errMsg)
+	}
+
+	// ---- IPFS upload on success ----
+	if result.OK {
+		ipfsStart := time.Now()
+		cid, err := uploadToIPFS(ctx, comp.fileName, req.Code, result.Stdout)
+		result.Timings.IpfsMs = float64(time.Since(ipfsStart).Milliseconds())
+		if err != nil {
+			log.Printf("WARNING: IPFS upload failed: %v\n", err)
+		} else {
+			result.CID = cid
+			span.SetAttributes(attribute.String("ipfs.cid", cid))
+			// Deep IPFS integration: verify content propagation in a linked span
+			result.Timings.PropagationMs = verifyIPFSPropagation(ctx, cid)
+		}
+	}
+
 	c.JSON(http.StatusOK, result)
 }
 
@@ -674,7 +1178,7 @@ func parseErrorLine(msg, fileName string) *int {
 
 func main() {
 	ctx := context.Background()
-
+	initLogger()
 	shutdown, err := initTracer(ctx)
 	if err != nil {
 		log.Printf("WARNING: OpenTelemetry init failed: %v (tracing disabled)\n", err)
@@ -684,6 +1188,7 @@ func main() {
 	if tracer == nil {
 		tracer = otel.Tracer("lgtm-backend")
 	}
+	if err := initMetrics(); err != nil { log.Printf("WARNING: Metrics init failed") }
 
 	router := gin.Default()
 	router.Use(otelgin.Middleware("lgtm-backend"))

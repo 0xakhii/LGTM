@@ -18,6 +18,7 @@ export interface Timings {
   compileMs: number | null; // null for languages that are not compiled
   runMs: number;
   ipfsMs: number;
+  propagationMs?: number | null;
 }
 
 export interface RunResult {
