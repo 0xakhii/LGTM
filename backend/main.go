@@ -1209,7 +1209,7 @@ func main() {
 		promclient.DefaultGatherer,
 		promhttp.HandlerOpts{EnableOpenMetrics: true},
 	)))
-	router.GET("/api/languages", getLanguages
+	router.GET("/api/languages", getLanguages)
 	router.POST("/api/run", runUserCode)
 	router.Run(":8080")
 }
