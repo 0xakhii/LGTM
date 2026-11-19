@@ -9,6 +9,7 @@ BACKEND_DIR   ?= ./backend
 FRONTEND_DIR  ?= ./frontend
 BACKEND_IMG   ?= lgtm-backend:local
 FRONTEND_IMG  ?= lgtm-frontend:local
+DASHBOARD_DIR ?= ./dashboards
 
 KIND_VERSION    ?= v0.25.0
 KUBECTL_VERSION ?= v1.31.0
@@ -21,7 +22,7 @@ export PATH := $(BIN):$(PATH)
 
 HOSTS_LINE := 127.0.0.1 lgtm.local grafana.lgtm.local ipfs.lgtm.local
 
-.PHONY: up deps cluster images load ingress deploy hosts status urls logs restart down clean
+.PHONY: up deps cluster images load ingress deploy hosts status urls logs restart down clean dashboards
 
 up: deps cluster images load ingress deploy hosts urls
 
@@ -57,10 +58,17 @@ ingress:
 
 # ---- 5. whole stack (IPFS, Tempo, Loki, Prometheus, Alloy, Grafana, app) ---
 deploy:
+	kubectl apply -f k8s/00-namespace.yaml
+	kubectl apply -f $(DASHBOARD_DIR)/
 	kubectl apply -f k8s/ || { echo ">> retrying (ingress webhook warming up)"; sleep 15; kubectl apply -f k8s/; }
 	kubectl -n $(NAMESPACE) rollout status statefulset/ipfs --timeout=240s
 	kubectl -n $(NAMESPACE) rollout status deploy/tempo deploy/loki deploy/prometheus deploy/grafana --timeout=240s
 	kubectl -n $(NAMESPACE) rollout status deploy/backend deploy/frontend --timeout=240s
+
+dashboards:
+	kubectl apply -f $(DASHBOARD_DIR)/
+	kubectl -n $(NAMESPACE) rollout restart deploy/grafana
+	kubectl -n $(NAMESPACE) rollout status deploy/grafana --timeout=120s
 
 hosts:
 	@grep -q "lgtm.local" /etc/hosts && echo ">> /etc/hosts already configured" || \

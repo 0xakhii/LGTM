@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	promclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
@@ -407,7 +408,7 @@ func initTracer(ctx context.Context) (func(), error) {
 }
 
 func initMetrics() error {
-	exporter, err := prometheus.New()
+	exporter, err := prometheus.New(prometheus.WithoutUnits(), prometheus.WithoutScopeInfo())
 	if err != nil {
 		return fmt.Errorf("failed to initialize prometheus exporter: %w", err)
 	}
@@ -876,6 +877,17 @@ func runUserCode(c *gin.Context) {
 		TraceID:  traceID,
 		Timings:  Timings{IpfsMs: 0},
 	}
+	start := time.Now()
+	defer func() {
+		stage := ""
+		if result.Error != nil {
+			stage = result.Error.Stage
+		} else if !result.OK {
+			stage = "internal"
+		}
+		recordExecutionMetrics(ctx, req.Language, result.OK, stage,
+			float64(time.Since(start).Milliseconds()), result)
+	}()
 
 	// ---- workspace ----
 	dir, err := os.MkdirTemp("", "lgtm-*")
@@ -1193,8 +1205,11 @@ func main() {
 	router := gin.Default()
 	router.Use(otelgin.Middleware("lgtm-backend"))
 
-	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	router.GET("/api/languages", getLanguages)
+	router.GET("/metrics", gin.WrapH(promhttp.HandlerFor(
+		promclient.DefaultGatherer,
+		promhttp.HandlerOpts{EnableOpenMetrics: true},
+	)))
+	router.GET("/api/languages", getLanguages
 	router.POST("/api/run", runUserCode)
 	router.Run(":8080")
 }

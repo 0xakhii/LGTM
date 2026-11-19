@@ -13,6 +13,10 @@ data:
         access: proxy
         url: http://prometheus:9090
         isDefault: true
+        jsonData:
+          exemplarTraceIdDestinations:
+            - name: trace_id
+              datasourceUid: tempo
       - name: Loki
         uid: loki
         type: loki
@@ -34,6 +38,8 @@ data:
             datasourceUid: loki
             spanStartTimeShift: "-5m"
             spanEndTimeShift: "5m"
+            filterByTraceID: true
+            filterBySpanID: false
             customQuery: true
             query: '{namespace="lgtm"} |= "$${__trace.traceId}"'
           tracesToMetrics:
@@ -70,6 +76,8 @@ spec:
           volumeMounts:
             - { name: datasources, mountPath: /etc/grafana/provisioning/datasources }
             - { name: data, mountPath: /var/lib/grafana }
+            - { name: dashboard-provider, mountPath: /etc/grafana/provisioning/dashboards }
+            - { name: dashboards, mountPath: /var/lib/grafana-dashboards }
           readinessProbe:
             httpGet: { path: /api/health, port: 3000 }
             initialDelaySeconds: 10
@@ -81,6 +89,13 @@ spec:
           configMap: { name: grafana-datasources }
         - name: data
           emptyDir: {}
+        - name: dashboard-provider
+          configMap: { name: grafana-dashboard-provider }
+        - name: dashboards
+          projected:
+            sources:
+              - configMap: { name: dashboard-metrics }
+              - configMap: { name: dashboard-traces }
 ---
 apiVersion: v1
 kind: Service

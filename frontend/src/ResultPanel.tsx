@@ -63,7 +63,7 @@ function Timeline({ t }: { t: Timings }) {
 }
 
 function ShareCard({ cid }: { cid: string }) {
-  const url = `http://localhost:5173/ipfs/${cid}`;
+  const url = `http://ipfs.lgtm.local/ipfs/${cid}`;
   const publicUrl = `https://ipfs.io/ipfs/${cid}`;
   const [copied, setCopied] = useState(false);
   const copy = async () => {
