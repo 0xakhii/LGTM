@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,11 @@ import (
 )
 
 var (
+	errSnippetNotFound = errors.New("snippet not found")
+	errSnippetInvalid  = errors.New("invalid shared snippet")
+	errIPFSUnavailable = errors.New("IPFS service unavailable")
+	errIPFSTimeout     = errors.New("IPFS request timed out")
+
 	tracer trace.Tracer
 	meter  metric.Meter
 
@@ -98,6 +104,12 @@ type RunResult struct {
 	CID      string    `json:"cid,omitempty"`
 	TraceID  string    `json:"traceId,omitempty"`
 	CodeHash string    `json:"codeHash,omitempty"`
+}
+
+type SharedSnippet struct {
+	Language string `json:"language" binding:"required"`
+	FileName string `json:"fileName" binding:"required"`
+	Code     string `json:"code" binding:"required"`
 }
 
 // ===================== Languages =====================
@@ -627,6 +639,228 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 		exceeded: exceeded,
 		err:      err,
 	}
+}
+
+// ===================== Snippet Sharing =====================
+
+func shareSnippet(c *gin.Context) {
+	var snippet SharedSnippet
+	if err := c.ShouldBindJSON(&snippet); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON snippet payload"})
+		return
+	}
+	if snippet.Language == "" || snippet.FileName == "" {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "snippet language and filename are required"})
+		return
+	}
+	if snippet.Code == "" {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "snippet code cannot be empty"})
+		return
+	}
+	if len([]byte(snippet.Code)) > 64*1024 {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "snippet exceeds 64 KB"})
+		return
+	}
+
+	payload, err := json.Marshal(snippet)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not encode snippet"})
+		return
+	}
+
+	cid, err := uploadSnippetToIPFS(c.Request.Context(), payload)
+	if err != nil {
+		writeSnippetUpstreamError(c, err)
+		return
+	}
+
+	hash := fmt.Sprintf("%x", sha256.Sum256(payload))[:12]
+	if err := storeSnippetInMFS(c.Request.Context(), hash, payload); err != nil {
+		writeSnippetUpstreamError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"key": hash, "cid": cid})
+}
+
+func getSnippet(c *gin.Context) {
+	key := c.Param("cid")
+	if key == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "missing share key"})
+		return
+	}
+	if len(key) == 12 {
+		if !regexp.MustCompile(`^[0-9a-fA-F]{12}$`).MatchString(key) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "share key must be 12 hexadecimal characters"})
+			return
+		}
+		key = strings.ToLower(key)
+	} else if len(key) < 10 || len(key) > 128 || !regexp.MustCompile(`^[A-Za-z0-9]+$`).MatchString(key) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid share key format"})
+		return
+	}
+
+	payload, err := downloadSnippetFromIPFS(c.Request.Context(), key)
+	if errors.Is(err, errSnippetNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "shared snippet does not exist or the link is invalid"})
+		return
+	}
+	if err != nil {
+		writeSnippetUpstreamError(c, err)
+		return
+	}
+
+	var snippet SharedSnippet
+	if err := json.Unmarshal(payload, &snippet); err != nil || snippet.Language == "" || snippet.FileName == "" {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "shared snippet data is corrupted or invalid"})
+		return
+	}
+	c.JSON(http.StatusOK, snippet)
+}
+
+func writeSnippetUpstreamError(c *gin.Context, err error) {
+	if errors.Is(err, errIPFSTimeout) {
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "IPFS timed out while retrieving or storing the snippet"})
+		return
+	}
+	c.JSON(http.StatusBadGateway, gin.H{"error": "IPFS could not complete the snippet operation"})
+}
+
+func uploadSnippetToIPFS(ctx context.Context, payload []byte) (string, error) {
+	apiURL := ipfsAPIURL()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "snippet.json")
+	if err != nil {
+		return "", fmt.Errorf("ipfs: create snippet part: %w", err)
+	}
+	if _, err := part.Write(payload); err != nil {
+		return "", fmt.Errorf("ipfs: write snippet: %w", err)
+	}
+	writer.Close()
+
+	uploadURL := apiURL + "/api/v0/add?pin=true&cid-version=1"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &body)
+	if err != nil {
+		return "", fmt.Errorf("ipfs: create snippet request: %w", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ipfs: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("ipfs: HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("ipfs: read snippet response: %w", err)
+	}
+
+	var cid string
+	for _, line := range bytes.Split(responseBody, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var entry ipfsAddResponse
+		if json.Unmarshal(line, &entry) == nil && entry.Hash != "" {
+			cid = entry.Hash
+		}
+	}
+	if cid == "" {
+		return "", errors.New("ipfs: snippet CID missing from response")
+	}
+	return cid, nil
+}
+
+func storeSnippetInMFS(ctx context.Context, hash string, payload []byte) error {
+	apiURL := ipfsAPIURL()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "snippet.json")
+	if err != nil {
+		return fmt.Errorf("ipfs: create MFS part: %w", err)
+	}
+	if _, err := part.Write(payload); err != nil {
+		return fmt.Errorf("ipfs: write MFS payload: %w", err)
+	}
+	writer.Close()
+
+	path := "/shares/" + hash + ".json"
+	writeURL := apiURL + "/api/v0/files/write?arg=" + url.QueryEscape(path) + "&create=true&parents=true&truncate=true"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, writeURL, &body)
+	if err != nil {
+		return fmt.Errorf("ipfs: create MFS request: %w", err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("ipfs: MFS write failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("ipfs: MFS HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+func downloadSnippetFromIPFS(ctx context.Context, key string) ([]byte, error) {
+	apiURL := ipfsAPIURL()
+
+	if len(key) == 12 {
+		matched, _ := regexp.MatchString(`^[0-9a-f]{12}$`, key)
+		if matched {
+			path := "/shares/" + key + ".json"
+			readURL := apiURL + "/api/v0/files/read?arg=" + url.QueryEscape(path)
+			payload, err := ipfsSnippetRequest(ctx, http.MethodPost, readURL, nil)
+			if err == nil {
+				return payload, nil
+			}
+			if !errors.Is(err, errIPFSUnavailable) && !errors.Is(err, errIPFSTimeout) {
+				return nil, errSnippetNotFound
+			}
+			return nil, err
+		}
+	}
+
+	// Backward compatibility for links created before short hashes.
+	catURL := apiURL + "/api/v0/cat?arg=" + url.QueryEscape(key)
+	return ipfsSnippetRequest(ctx, http.MethodPost, catURL, nil)
+}
+
+func ipfsSnippetRequest(ctx context.Context, method, requestURL string, body io.Reader) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("ipfs: create snippet request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errIPFSTimeout
+		}
+		return nil, fmt.Errorf("%w: %v", errIPFSUnavailable, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		text := strings.ToLower(string(body))
+		if resp.StatusCode == http.StatusNotFound || strings.Contains(text, "not found") || strings.Contains(text, "does not exist") || strings.Contains(text, "no link named") {
+			return nil, errSnippetNotFound
+		}
+		if resp.StatusCode == http.StatusBadRequest {
+			return nil, fmt.Errorf("ipfs rejected the snippet key: HTTP 400")
+		}
+		return nil, fmt.Errorf("%w: HTTP %d", errIPFSUnavailable, resp.StatusCode)
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, fmt.Errorf("ipfs: read snippet: %w", err)
+	}
+	return payload, nil
 }
 
 // ===================== IPFS =====================
@@ -1211,5 +1445,7 @@ func main() {
 	)))
 	router.GET("/api/languages", getLanguages)
 	router.POST("/api/run", runUserCode)
+	router.POST("/api/share", shareSnippet)
+	router.GET("/api/share/:cid", getSnippet)
 	router.Run(":8080")
 }

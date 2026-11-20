@@ -40,3 +40,19 @@ export function saveJSON(key: string, value: unknown) {
     /* storage can be unavailable; drafts are a convenience only */
   }
 }
+
+export interface SharedSnippet {
+  language: string;
+  fileName: string;
+  code: string;
+}
+
+export function createShareUrl(key: string): string {
+  return `${window.location.origin}${window.location.pathname}#share=${encodeURIComponent(key)}`;
+}
+
+export function readSharedCid(hash = window.location.hash): string | null {
+  if (!hash.startsWith('#share=')) return null;
+  const cid = hash.slice('#share='.length);
+  return cid ? decodeURIComponent(cid) : null;
+}

@@ -1,14 +1,91 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Editor, { type OnMount } from '@monaco-editor/react';
-import { getLanguages, runCode } from './api';
+import { getLanguages, getSharedSnippet, runCode, shareSnippet } from './api';
 import ResultPanel from './ResultPanel';
 import type { Language, RunResult, Status } from './types';
-import { loadJSON, saveJSON } from './util';
+import { copyText, createShareUrl, loadJSON, readSharedCid, saveJSON, type SharedSnippet } from './util';
 
 type MonacoApi = Parameters<OnMount>[1];
 type EditorApi = Parameters<OnMount>[0];
 
+type Toast = {
+  id: number;
+  title: string;
+  message: string;
+  kind: 'error' | 'success';
+};
+
+function Toast({ toast, onClose }: { toast: Toast | null; onClose: () => void }) {
+  if (!toast) return null;
+  return (
+    <div className={`toast ${toast.kind}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+      <div>
+        <strong>{toast.title}</strong>
+        <p>{toast.message}</p>
+      </div>
+      <button type="button" aria-label="Close notification" onClick={onClose}>×</button>
+    </div>
+  );
+}
+
+function ShareView({ snippet }: { snippet: SharedSnippet }) {
+  const [copied, setCopied] = useState(false);
+  const lines = snippet.code.split('\n');
+
+  const copy = async () => {
+    const ok = await copyText(snippet.code);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <div className="share-page">
+      <header className="share-header">
+        <div className="brand">
+          <span className="mark" aria-hidden="true" />
+          <h1>LGTM <span>shared snippet</span></h1>
+        </div>
+        <div className="actions">
+          <button className="ghost" onClick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
+          <a className="run share-open" href={window.location.pathname}>Open in playground</a>
+        </div>
+      </header>
+
+      <main className="share-surface">
+        <article className="shared-code">
+          <div className="shared-file mono">
+            <span>{snippet.fileName}</span>
+            <span className="language-tag">{snippet.language}</span>
+          </div>
+          <div className="code-window" role="region" aria-label="Shared code">
+            <ol className="line-numbers" aria-hidden="true">
+              {lines.map((_, index) => <li key={index}>{index + 1}</li>)}
+            </ol>
+            <pre><code>{snippet.code}</code></pre>
+          </div>
+        </article>
+      </main>
+    </div>
+  );
+}
+
 export default function App() {
+  const [shareCid] = useState(() => readSharedCid());
+  const [sharedSnippet, setSharedSnippet] = useState<SharedSnippet | null>(null);
+  const [shareLoadError, setShareLoadError] = useState<string | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
+
+  const showToast = (title: string, message: string, kind: Toast['kind'] = 'error') => {
+    setToast({ id: Date.now(), title, message, kind });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timeout = window.setTimeout(() => setToast(null), toast.kind === 'error' ? 6000 : 2600);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
   const [languages, setLanguages] = useState<Language[]>([]);
   const [langId, setLangId] = useState<string>(() => loadJSON('lgtm:lang', ''));
   const [drafts, setDrafts] = useState<Record<string, string>>(() => loadJSON('lgtm:drafts', {}));
@@ -24,8 +101,25 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    getLanguages().then(setLanguages).catch((e: Error) => setLoadError(e.message));
+    getLanguages().then(setLanguages).catch((e: Error) => {
+      setLoadError(e.message);
+      showToast('Couldn’t load languages', e.message);
+    });
   }, []);
+
+  useEffect(() => {
+    if (!shareCid) return;
+    getSharedSnippet(shareCid).then(setSharedSnippet).catch((e: Error) => {
+      setShareLoadError(e.message);
+      showToast('Couldn’t load shared snippet', e.message);
+    });
+  }, [shareCid]);
+
+  useEffect(() => {
+    if (!sharedSnippet || !languages.length) return;
+    setLangId(sharedSnippet.language);
+    setDrafts((drafts) => ({ ...drafts, [sharedSnippet.language]: sharedSnippet.code }));
+  }, [languages, sharedSnippet]);
 
   const lang = languages.find((l) => l.id === langId) ?? languages[0];
   const code = lang ? drafts[lang.id] ?? lang.example : '';
@@ -77,8 +171,10 @@ export default function App() {
       if (r.error?.stage === 'compile' && r.error.line) markLine(r.error.line, r.error.message);
     } catch (e) {
       if ((e as Error).name === 'AbortError') { setStatus('idle'); return; }
-      setNetworkError((e as Error).message);
+      const message = (e as Error).message;
+      setNetworkError(message);
       setStatus('failed');
+      showToast('Run failed', message);
     }
   }, [lang, code, status]);
 
@@ -98,6 +194,45 @@ export default function App() {
     clearMarkers();
   };
 
+  const [shareLabel, setShareLabel] = useState('Share');
+  const share = async () => {
+    if (!lang) return;
+    setShareLabel('Sharing...');
+    let url: string;
+    try {
+      const cid = await shareSnippet({ language: lang.id, fileName: lang.fileName, code });
+      url = createShareUrl(cid);
+    } catch (e) {
+      const message = (e as Error).message;
+      setShareLabel('Share failed');
+      showToast('Couldn’t create share link', message);
+      window.setTimeout(() => setShareLabel('Share'), 1600);
+      return;
+    }
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: `${lang.label} snippet`, text: 'Shared from LGTM', url });
+        return;
+      } catch (e) {
+        if ((e as Error).name === 'AbortError') return;
+        showToast('Sharing unavailable', (e as Error).message);
+      }
+    }
+    if (await copyText(url)) {
+      setShareLabel('Link copied');
+      showToast('Share link copied', 'The link is ready to send.', 'success');
+      window.setTimeout(() => setShareLabel('Share'), 1600);
+    } else {
+      showToast('Couldn’t copy link', 'Allow clipboard access or copy the share URL manually.');
+    }
+  };
+
+  if (shareCid) {
+    if (shareLoadError) return <><Toast toast={toast} onClose={() => setToast(null)} /><div className="share-page"><main className="share-surface"><div className="error flat"><h3>Couldn’t load shared snippet</h3><p>{shareLoadError}</p></div></main></div></>;
+    if (!sharedSnippet) return <div className="share-page"><main className="share-surface"><div className="spinner" aria-label="Loading shared snippet" /></main></div>;
+    return <ShareView snippet={sharedSnippet} />;
+  }
+
   const running = status === 'running';
 
   return (
@@ -116,6 +251,7 @@ export default function App() {
             </select>
           </label>
           <button className="ghost" onClick={reset} disabled={!lang}>Reset example</button>
+          <button className="ghost" onClick={share} disabled={!lang}>{shareLabel}</button>
           <button className="run" onClick={run} disabled={running || !lang}>
             {running ? <><span className="spinner sm" /> Running</> : <>Run <kbd>Ctrl ⏎</kbd></>}
           </button>
@@ -162,6 +298,7 @@ export default function App() {
       <footer className="footer">
         LGTM by <a href="https://profile.intra.42.fr/users/ojamal" target="_blank">ojamal</a>
       </footer>
+      <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );
 }
