@@ -1202,8 +1202,8 @@ func main() {
 	}
 	if err := initMetrics(); err != nil { log.Printf("WARNING: Metrics init failed") }
 
-	router := gin.Default()
-	router.Use(otelgin.Middleware("lgtm-backend"))
+	router := gin.New()
+	router.Use(gin.Recovery(), otelgin.Middleware("lgtm-backend"), jsonLoggerMiddleware())
 
 	router.GET("/metrics", gin.WrapH(promhttp.HandlerFor(
 		promclient.DefaultGatherer,

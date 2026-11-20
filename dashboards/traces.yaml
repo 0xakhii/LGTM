@@ -9,7 +9,7 @@ data:
   traces.json: |-
     {
       "uid": "lgtm-traces",
-      "title": "LGTM - Traces (Detective's Tool)",
+      "title": "LGTM - Traces",
       "tags": [
         "lgtm",
         "traces"

@@ -67,6 +67,30 @@ data:
       forward_to = [loki.write.default.receiver]
     }
 
+    otelcol.receiver.otlp "default" {
+      grpc {
+        endpoint = "0.0.0.0:4317"
+      }
+      output {
+        traces = [otelcol.processor.batch.default.input]
+      }
+    }
+
+    otelcol.processor.batch "default" {
+      output {
+        traces = [otelcol.exporter.otlp.tempo.input]
+      }
+    }
+
+    otelcol.exporter.otlp "tempo" {
+      client {
+        endpoint = "tempo:4317"
+        tls {
+          insecure = true
+        }
+      }
+    }
+
     loki.write "default" {
       endpoint {
         url = "http://loki:3100/loki/api/v1/push"
@@ -97,6 +121,7 @@ spec:
             - --server.http.listen-addr=0.0.0.0:12345
           ports:
             - { name: http, containerPort: 12345 }
+            - { name: otlp-grpc, containerPort: 4317 }
           volumeMounts:
             - { name: config, mountPath: /etc/alloy }
             - { name: data, mountPath: /var/lib/alloy/data }
@@ -108,3 +133,14 @@ spec:
           configMap: { name: alloy-config }
         - name: data
           emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alloy
+  namespace: lgtm
+spec:
+  selector: { app: alloy }
+  ports:
+    - { name: otlp-grpc, port: 4317, targetPort: 4317 }
+    - { name: http,      port: 12345, targetPort: 12345 }

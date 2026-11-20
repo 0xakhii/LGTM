@@ -9,7 +9,7 @@ data:
   metrics.json: |-
     {
       "uid": "lgtm-metrics",
-      "title": "LGTM - Metrics (Big Picture)",
+      "title": "LGTM - Metrics",
       "tags": [
         "lgtm",
         "metrics"

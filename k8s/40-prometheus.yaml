@@ -11,6 +11,8 @@ data:
     scrape_configs:
       - job_name: lgtm-backend
         metrics_path: /metrics
+        scrape_interval: 5s
+        scrape_protocols: [OpenMetricsText1.0.0, PrometheusText0.0.4]
         static_configs:
           - targets: ["backend:8080"]
       - job_name: tempo
@@ -45,6 +47,7 @@ spec:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
             - --storage.tsdb.retention.time=24h
+            - --enable-feature=exemplar-storage
           ports:
             - { name: http, containerPort: 9090 }
           volumeMounts:

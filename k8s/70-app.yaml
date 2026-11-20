@@ -17,7 +17,9 @@ spec:
           image: lgtm-backend:local
           imagePullPolicy: IfNotPresent
           env:
-            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "tempo:4317" }
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "alloy:4317" }
+            - { name: OTEL_GO_X_EXEMPLAR,          value: "true" }
+            - { name: OTEL_METRICS_EXEMPLAR_FILTER, value: "trace_based" }
             - { name: IPFS_API_URL,                value: "http://ipfs:5001" }
             - { name: GIN_MODE,                    value: release }
           ports:
