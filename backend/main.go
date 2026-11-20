@@ -262,8 +262,10 @@ var compilers = map[string]compiler{
 	"python": {
 		fileName: "main.py",
 		getCmd: func(dir string) ([]string, []string, error) {
-			// Python is executed by the WASI runtime below. Do not fall back to
-			// the native interpreter, which would run outside the WASM sandbox.
+			// Python is run by the prebuilt WASI interpreter in the execution phase.
+			if _, err := os.Stat("/opt/wasm-runtimes/python.wasm"); err != nil {
+				return nil, nil, errors.New("Python WASI runtime not found")
+			}
 			return nil, nil, nil
 		},
 	},
@@ -1211,8 +1213,7 @@ func runUserCode(c *gin.Context) {
 	var fsCfg wazero.FSConfig
 
 	if req.Language == "python" {
-		runtimePath := "/opt/wasm-runtimes/python.wasm"
-		b, err := os.ReadFile(runtimePath)
+		b, err := os.ReadFile("/opt/wasm-runtimes/python.wasm")
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Python WASI runtime is not installed"})
 			return
@@ -1224,13 +1225,17 @@ func runUserCode(c *gin.Context) {
 
 		wasmBytes = b
 		wasmArgs = []string{"python", "-c", req.Code}
-		wasmStdin = nil
 	} else {
 		b, err := os.ReadFile(filepath.Join(dir, "module.wasm"))
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read compiled WASM module"})
 			return
 		}
+		if len(b) < 4 || string(b[:4]) != "\x00asm" {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid compiled WASM module"})
+			return
+		}
+
 		wasmBytes = b
 		wasmArgs = []string{"module.wasm"}
 	}

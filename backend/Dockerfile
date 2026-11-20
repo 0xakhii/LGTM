@@ -38,10 +38,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --n
 # Python never runs as a native host process.
 RUN set -eux; \
     mkdir -p /opt/wasm-runtimes; \
-    curl -fsSL "https://github.com/vmware-labs/webassembly-language-runtimes/releases/download/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0-wasi-sdk-20.0.tar.gz" | tar -xz -C /tmp; \
-    cp /tmp/bin/python-3.12.0.wasm /opt/wasm-runtimes/python.wasm; \
-    cp -a /tmp/usr /opt/wasm-runtimes/; \
-    rm -rf /tmp/bin /tmp/usr
+    curl -fsSL "https://github.com/vmware-labs/webassembly-language-runtimes/releases/download/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0.wasm" -o /opt/wasm-runtimes/python.wasm
 
 # TinyGo
 RUN set -eux; A="$(dpkg --print-architecture)"; \
