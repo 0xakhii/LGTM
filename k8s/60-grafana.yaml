@@ -96,6 +96,7 @@ spec:
             sources:
               - configMap: { name: dashboard-metrics }
               - configMap: { name: dashboard-traces }
+              - configMap: { name: dashboard-kubernetes }
 ---
 apiVersion: v1
 kind: Service

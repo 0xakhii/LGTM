@@ -262,9 +262,8 @@ var compilers = map[string]compiler{
 	"python": {
 		fileName: "main.py",
 		getCmd: func(dir string) ([]string, []string, error) {
-			if _, err := exec.LookPath("python3"); err == nil {
-				return []string{"python3", "-m", "py_compile", "main.py"}, nil, nil
-			}
+			// Python is executed by the WASI runtime below. Do not fall back to
+			// the native interpreter, which would run outside the WASM sandbox.
 			return nil, nil, nil
 		},
 	},
@@ -275,7 +274,7 @@ var compilers = map[string]compiler{
 const (
 	maxTimeout        = 5 * time.Second
 	maxCompileTimeout = 20 * time.Second
-	maxMemoryPages    = 160       // 160 × 64 KiB = 10 MiB
+	maxMemoryPages    = 2048      // 2048 × 64 KiB = 128 MiB
 	maxOutputBytes    = 10 * 1024 // 10 KiB
 )
 
@@ -1214,80 +1213,18 @@ func runUserCode(c *gin.Context) {
 	if req.Language == "python" {
 		runtimePath := "/opt/wasm-runtimes/python.wasm"
 		b, err := os.ReadFile(runtimePath)
-		if err == nil && len(b) >= 4 && string(b[:4]) == "\x00asm" {
-			wasmBytes = b
-			wasmArgs = []string{"python", "-c", req.Code}
-			wasmStdin = []byte(req.Code)
-			if _, err := os.Stat("/opt/wasm-runtimes/lib"); err == nil {
-				fsCfg = wazero.NewFSConfig().WithDirMount("/opt/wasm-runtimes/lib", "/lib")
-			}
-		} else {
-			// Fallback: run python3 directly in the container with time & output limits
-			runCtx, runSpan := tracer.Start(ctx, "wasm.execute", trace.WithAttributes(
-				attribute.String("runtime", "python3-native"),
-				attribute.Int("output_limit_bytes", maxOutputBytes),
-			))
-			defer runSpan.End()
-
-			runStart := time.Now()
-			pyCtx, pyCancel := context.WithTimeout(runCtx, maxTimeout)
-			defer pyCancel()
-
-			cmd := exec.CommandContext(pyCtx, "python3", "-c", req.Code)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			runErr := cmd.Run()
-
-			result.Timings.RunMs = float64(time.Since(runStart).Milliseconds())
-			result.Stdout = limitStr(stdout.String(), maxOutputBytes)
-			result.Stderr = limitStr(stderr.String(), maxOutputBytes)
-
-			if pyCtx.Err() == context.DeadlineExceeded {
-				result.OK = false
-				result.ExitCode = -1
-				result.Error = &RunError{
-					Stage:   "timeout",
-					Message: "The program was stopped after 5 seconds.",
-				}
-				runSpan.SetStatus(codes.Error, "The program was stopped after 5 seconds.")
-				span.SetStatus(codes.Error, "The program was stopped after 5 seconds.")
-			} else if runErr != nil {
-				result.OK = false
-				result.ExitCode = getExitCode(runErr)
-				errMsg := result.Stderr
-				if errMsg == "" {
-					errMsg = runErr.Error()
-				}
-				result.Error = &RunError{
-					Stage:   "run",
-					Message: errMsg,
-				}
-				runSpan.RecordError(runErr)
-				runSpan.SetStatus(codes.Error, errMsg)
-				span.SetStatus(codes.Error, errMsg)
-			} else {
-				result.OK = true
-				result.ExitCode = 0
-			}
-
-			// ---- IPFS upload on success (Python fallback) ----
-			if result.OK {
-				ipfsStart := time.Now()
-				cid, err := uploadToIPFS(ctx, comp.fileName, req.Code, result.Stdout)
-				result.Timings.IpfsMs = float64(time.Since(ipfsStart).Milliseconds())
-				if err != nil {
-					log.Printf("WARNING: IPFS upload failed: %v\n", err)
-				} else {
-					result.CID = cid
-					span.SetAttributes(attribute.String("ipfs.cid", cid))
-					result.Timings.PropagationMs = verifyIPFSPropagation(ctx, cid)
-				}
-			}
-
-			c.JSON(http.StatusOK, result)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Python WASI runtime is not installed"})
 			return
 		}
+		if len(b) < 4 || string(b[:4]) != "\x00asm" {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid Python WASI runtime"})
+			return
+		}
+
+		wasmBytes = b
+		wasmArgs = []string{"python", "-c", req.Code}
+		wasmStdin = nil
 	} else {
 		b, err := os.ReadFile(filepath.Join(dir, "module.wasm"))
 		if err != nil {
@@ -1404,11 +1341,11 @@ func isMemoryError(err error) bool {
 
 func parseErrorLine(msg, fileName string) *int {
 	patterns := []string{
-		regexp.QuoteMeta("./"+fileName) + `:(\d+)`,                 // Go: ./main.go:5:2:
-		regexp.QuoteMeta(fileName) + `:(\d+)`,                       // C/C++: main.c:5:2:
-		`--> ` + regexp.QuoteMeta(fileName) + `:(\d+)`,              // Rust: --> main.rs:5:5
-		`File "` + regexp.QuoteMeta(fileName) + `", line (\d+)`,     // Python: File "main.py", line 3
-		`main.py:(\d+)`,                                             // Python fallback
+		regexp.QuoteMeta("./"+fileName) + `:(\d+)`,              // Go: ./main.go:5:2:
+		regexp.QuoteMeta(fileName) + `:(\d+)`,                   // C/C++: main.c:5:2:
+		`--> ` + regexp.QuoteMeta(fileName) + `:(\d+)`,          // Rust: --> main.rs:5:5
+		`File "` + regexp.QuoteMeta(fileName) + `", line (\d+)`, // Python: File "main.py", line 3
+		`main.py:(\d+)`, // Python fallback
 	}
 	for _, p := range patterns {
 		if m := regexp.MustCompile(p).FindStringSubmatch(msg); len(m) > 1 {
@@ -1434,7 +1371,9 @@ func main() {
 	if tracer == nil {
 		tracer = otel.Tracer("lgtm-backend")
 	}
-	if err := initMetrics(); err != nil { log.Printf("WARNING: Metrics init failed") }
+	if err := initMetrics(); err != nil {
+		log.Printf("WARNING: Metrics init failed")
+	}
 
 	router := gin.New()
 	router.Use(gin.Recovery(), otelgin.Middleware("lgtm-backend"), jsonLoggerMiddleware())

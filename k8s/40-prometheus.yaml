@@ -1,4 +1,33 @@
-# Prometheus plays the "M" (metrics) role; it scrapes the backend's /metrics endpoint.
+# Prometheus plays the "M" (metrics) role; it scrapes the backend's /metrics endpoint
+# and, for the infrastructure dashboard, cAdvisor, kube-state-metrics and node-exporter.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: lgtm
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "nodes/metrics", "nodes/proxy", "pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: lgtm
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -21,6 +50,49 @@ data:
       - job_name: loki
         static_configs:
           - targets: ["loki:3100"]
+
+      # ---- Kubernetes infrastructure (bonus dashboard) ----
+      # Per-container CPU / memory / network, read from each node's kubelet (cAdvisor)
+      # through the API server proxy, so no kubelet certificate handling is needed.
+      - job_name: kubernetes-cadvisor
+        scrape_interval: 10s
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          - target_label: __address__
+            replacement: kubernetes.default.svc:443
+          - source_labels: [__meta_kubernetes_node_name]
+            regex: (.+)
+            target_label: __metrics_path__
+            replacement: /api/v1/nodes/$1/proxy/metrics/cadvisor
+          - source_labels: [__meta_kubernetes_node_name]
+            target_label: node
+      # Object state: pod phases, restarts, node conditions, deployment replicas
+      - job_name: kube-state-metrics
+        scrape_interval: 10s
+        static_configs:
+          - targets: ["kube-state-metrics:8080"]
+      # Host CPU / memory / disk / network of every node
+      - job_name: node-exporter
+        scrape_interval: 10s
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: ["lgtm"]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: node-exporter
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_ip]
+            replacement: $1:9100
+            target_label: __address__
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -35,6 +107,7 @@ spec:
     metadata:
       labels: { app: prometheus }
     spec:
+      serviceAccountName: prometheus
       enableServiceLinks: false
       securityContext:
         fsGroup: 65534
@@ -57,7 +130,7 @@ spec:
             httpGet: { path: /-/ready, port: 9090 }
           resources:
             requests: { cpu: 50m, memory: 128Mi }
-            limits:   { memory: 512Mi }
+            limits:   { memory: 768Mi }
       volumes:
         - name: config
           configMap: { name: prometheus-config }

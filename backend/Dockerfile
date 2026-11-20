@@ -34,6 +34,15 @@ RUN set -eux; \
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path \
     --profile minimal --default-toolchain stable --target wasm32-wasip1
 
+# Python 3.12 WASI runtime. The server executes this module with wazero;
+# Python never runs as a native host process.
+RUN set -eux; \
+    mkdir -p /opt/wasm-runtimes; \
+    curl -fsSL "https://github.com/vmware-labs/webassembly-language-runtimes/releases/download/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0-wasi-sdk-20.0.tar.gz" | tar -xz -C /tmp; \
+    cp /tmp/bin/python-3.12.0.wasm /opt/wasm-runtimes/python.wasm; \
+    cp -a /tmp/usr /opt/wasm-runtimes/; \
+    rm -rf /tmp/bin /tmp/usr
+
 # TinyGo
 RUN set -eux; A="$(dpkg --print-architecture)"; \
     curl -fsSL -o /tmp/tinygo.deb "https://github.com/tinygo-org/tinygo/releases/download/v0.35.0/tinygo_0.35.0_${A}.deb"; \
