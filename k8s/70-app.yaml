@@ -12,14 +12,24 @@ spec:
       labels: { app: backend }
     spec:
       enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: backend
           image: lgtm-backend:local
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "alloy:4317" }
             - { name: OTEL_GO_X_EXEMPLAR,          value: "true" }
             - { name: OTEL_METRICS_EXEMPLAR_FILTER, value: "trace_based" }
+            - { name: PYROSCOPE_SERVER_ADDRESS,    value: "http://pyroscope:4040" }
             - { name: IPFS_API_URL,                value: "http://ipfs:5001" }
             - { name: GIN_MODE,                    value: release }
           ports:

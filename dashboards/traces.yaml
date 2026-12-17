@@ -120,7 +120,7 @@ data:
                 "type": "prometheus",
                 "uid": "prometheus"
               },
-              "expr": "sum(rate(execution_duration_ms_sum[$__range])) / sum(rate(execution_duration_ms_count[$__range]))",
+              "expr": "(sum(increase(execution_duration_ms_sum[$__range])) / sum(increase(execution_duration_ms_count[$__range]))) or (sum(execution_duration_ms_sum) / sum(execution_duration_ms_count))",
               "legendFormat": "mean",
               "refId": "A",
               "editorMode": "code",
@@ -549,6 +549,17 @@ data:
               "expr": "histogram_quantile(0.95, sum by (le)(rate(ipfs_upload_duration_ms_bucket[$__rate_interval])))",
               "legendFormat": "ipfs p95",
               "refId": "C",
+              "editorMode": "code",
+              "exemplar": true
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "histogram_quantile(0.95, sum by (le)(rate(ipfs_propagation_duration_ms_bucket[$__rate_interval])))",
+              "legendFormat": "ipfs propagation p95",
+              "refId": "D",
               "editorMode": "code",
               "exemplar": true
             }

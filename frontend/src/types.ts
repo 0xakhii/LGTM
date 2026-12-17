@@ -6,7 +6,7 @@ export interface Language {
   example: string;   // pre-loaded program
 }
 
-export type Stage = 'compile' | 'run' | 'timeout' | 'memory' | 'output_limit';
+export type Stage = 'compile' | 'run' | 'timeout' | 'memory' | 'output_limit' | 'ipfs';
 
 export interface RunError {
   stage: Stage;

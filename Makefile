@@ -28,7 +28,16 @@ up: deps cluster images load ingress deploy hosts urls
 
 # ---- 1. required packages --------------------------------------------------
 deps:
-	@command -v docker >/dev/null || { echo "ERROR: docker is required (https://docs.docker.com/engine/install/)"; exit 1; }
+	@command -v curl >/dev/null || { echo "ERROR: curl is required"; exit 1; }
+	@if ! command -v docker >/dev/null; then \
+		if [ "$(OS)" = "linux" ]; then \
+			echo ">> installing docker (sudo)"; \
+			curl -fsSL https://get.docker.com | sudo sh; \
+			sudo systemctl enable --now docker || true; \
+		else \
+			echo "ERROR: docker is required (https://docs.docker.com/engine/install/)"; exit 1; \
+		fi; \
+	fi
 	@mkdir -p $(BIN)
 	@command -v kind >/dev/null || { echo ">> installing kind $(KIND_VERSION)"; \
 		curl -fsSLo $(BIN)/kind https://kind.sigs.k8s.io/dl/$(KIND_VERSION)/kind-$(OS)-$(ARCH) && chmod +x $(BIN)/kind; }
@@ -56,13 +65,14 @@ ingress:
 	kubectl wait --namespace ingress-nginx --for=condition=ready pod \
 		--selector=app.kubernetes.io/component=controller --timeout=240s
 
-# ---- 5. whole stack (IPFS, Tempo, Loki, Prometheus, Alloy, Grafana, app) ---
+# ---- 5. whole stack (IPFS, Tempo, Loki, Prometheus, Pyroscope, Alloy, Grafana, app) ---
 deploy:
 	kubectl apply -f k8s/00-namespace.yaml
 	kubectl apply -f $(DASHBOARD_DIR)/
 	kubectl apply -f k8s/ || { echo ">> retrying (ingress webhook warming up)"; sleep 15; kubectl apply -f k8s/; }
 	kubectl -n $(NAMESPACE) rollout status statefulset/ipfs --timeout=240s
-	kubectl -n $(NAMESPACE) rollout status deploy/tempo deploy/loki deploy/prometheus deploy/grafana --timeout=240s
+	kubectl -n $(NAMESPACE) rollout status deploy/tempo deploy/loki deploy/prometheus deploy/pyroscope deploy/kube-state-metrics deploy/grafana --timeout=240s
+	kubectl -n $(NAMESPACE) rollout status daemonset/alloy daemonset/node-exporter --timeout=240s
 	kubectl -n $(NAMESPACE) rollout status deploy/backend deploy/frontend --timeout=240s
 
 dashboards:
@@ -71,8 +81,11 @@ dashboards:
 	kubectl -n $(NAMESPACE) rollout status deploy/grafana --timeout=120s
 
 hosts:
-	@grep -q "lgtm.local" /etc/hosts && echo ">> /etc/hosts already configured" || \
-		{ echo ">> adding hosts entry (sudo)"; echo "$(HOSTS_LINE)" | sudo tee -a /etc/hosts >/dev/null; }
+	@if grep -qw "lgtm.local" /etc/hosts && grep -qw "grafana.lgtm.local" /etc/hosts && grep -qw "ipfs.lgtm.local" /etc/hosts; then \
+		echo ">> /etc/hosts already configured"; \
+	else \
+		echo ">> adding hosts entry (sudo)"; echo "$(HOSTS_LINE)" | sudo tee -a /etc/hosts >/dev/null; \
+	fi
 
 urls:
 	@echo ""

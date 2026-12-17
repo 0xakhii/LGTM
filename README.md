@@ -6,63 +6,68 @@
 
 ## Description
 
-**LGTM** is a small online code playground (think "mini Compiler Explorer") built to be **fully observable**.
-A user writes a program in the browser, the backend compiles it to **WebAssembly**, runs it in a sandbox, uploads the
-source and its output to **IPFS**, and returns the result together with a **CID** and a **trace ID**.
+**LGTM** is an observable WebAssembly code playground built to run inside a local Kubernetes cluster.
+A user writes a program in the browser, the backend compiles it to **WebAssembly**, executes it inside a capability-restricted **WASI** sandbox, packages the source code and output into an **IPFS** directory, and returns the execution result alongside the **CID** and **trace ID**.
 
-The goal of the project is not the playground itself but what surrounds it: every execution is measured, traced and
-logged, and the three signals are **correlated** so you can jump from a slow data point on a graph, to the exact
-trace, to the exact log lines. The whole infrastructure runs on a local Kubernetes cluster and is deployed with one
-`make` command.
+The core goal is end-to-end **observability**: every run emits OpenTelemetry metrics, distributed traces, structured JSON logs, and continuous CPU/memory profiles — all correlated in Grafana so you can jump from a metric exemplar to its trace, to its span logs, and to the exact CPU/memory flamegraph for that span.
 
 ### Overview
 
-- **Web app** (React + Monaco editor): pick a language, edit code, run it, see stdout/stderr, timings, CID and trace link.
-- **Backend** (Go + Gin): compiles to WASM, runs it with [wazero](https://wazero.io/) under strict limits, uploads to IPFS.
-- **IPFS (Kubo)**: stores a directory with the source code and its output, served by a local gateway.
-- **LGTM stack**: Grafana, Loki (logs), Tempo (traces), Prometheus (metrics), Grafana Alloy (telemetry pipeline).
-- **Kubernetes** (kind) + ingress-nginx, reachable at `lgtm.local`, `grafana.lgtm.local` and `ipfs.lgtm.local`.
+- **Web app** (React + Monaco editor): choose a language, edit code, run it, inspect stdout/stderr, per-stage timings, IPFS CID, trace link, and short share URLs.
+- **Backend** (Go + Gin): compiles Go, Rust, C, and C++ to WASM and runs them — plus Python via a CPython WASI binary — inside [wazero](https://wazero.io/) under strict capability limits, then uploads to IPFS.
+- **IPFS (Kubo)**: stores a pinned directory containing the source file and `output.txt`, served via `ipfs.lgtm.local` and instrumented with OpenTelemetry tracing.
+- **LGTM + P stack**: Grafana, Loki (logs), Tempo (traces), Prometheus (metrics with exemplars), Pyroscope (continuous CPU & memory profiling), and Grafana Alloy (telemetry collector & log shipper).
+- **Kubernetes** (`kind`) + `ingress-nginx`, exposing `lgtm.local`, `grafana.lgtm.local`, and `ipfs.lgtm.local`.
 
 ### Features
 
-- Languages: **Go** (TinyGo), **Rust** (`wasm32-wasip1`), **C** and **C++** (wasi-sdk/clang), **Python**.
-- Sandbox limits: **5 s** run timeout, **10 MiB** memory, **10 KiB** output (compile timeout 20 s).
-- Each run is identified by a **code hash** (SHA-256 prefix) and, once uploaded, by its **IPFS CID**.
-- Traces with the spans: HTTP request (root) → compilation → WASM execution → IPFS upload; errors mark the trace.
-- Two provisioned Grafana dashboards (metrics and traces), with exemplars and log correlation.
+- **Polyglot WASI runtime**: **Go** (TinyGo), **Rust** (`wasm32-wasip1`), **C** and **C++** (`wasi-sdk` clang/clang++), and **Python** (`python-3.12.0.wasm`).
+- **Sandbox limits**: **5 s** execution timeout, **10 MiB** memory cap for compiled WASM languages (**128 MiB** for the CPython WASI interpreter), **10 KiB** combined stdout/stderr output cap (cancelling execution immediately on overflow), **64 KiB** max code size, **20 s** compile timeout, no network sockets, and no host filesystem mounts.
+- **Run identification & error tracking**: SHA-256 code hash (`run.code_hash`), language (`run.language`), and IPFS CID (`ipfs.cid`) on root spans; both user-code failures and service failures (e.g., IPFS unreachable) mark traces as `error` and increment `executions_failed_total`.
+- **Four provisioned Grafana dashboards**: Metrics, Traces, Kubernetes infrastructure, and Performance Profiling.
+
+### Bonus Features
+
+1. **Deep IPFS Integration**: Kubo exports OTLP traces to Alloy/Tempo (`OTEL_TRACES_EXPORTER=otlp`), linking W3C `traceparent` spans from `ipfs.upload` and `ipfs.network_propagation` (`/api/v0/routing/provide` + swarm peer check) with Kubo's internal spans, plus `ipfs_propagation_duration_ms` metrics.
+2. **Infrastructure Observability**: `kube-state-metrics`, `node-exporter`, and kubelet cAdvisor scraping feed a dedicated **LGTM - Kubernetes infrastructure** dashboard tracking cluster CPU/memory, node network/disk, pod phases, container restarts, and memory-vs-limit ratios.
+3. **Polyglot Platform**: Five languages (Go, Rust, C, C++, Python) all executing inside sandboxed WASI modules via `wazero` with a shared compilation cache.
+4. **Social Sharing**: Short 12-character SHA-256 share links (`#share=<key>`) stored via IPFS MFS (`/shares/<key>.json`) with a dedicated read-only viewer and one-click "Open in playground".
+5. **Performance Profiling**: Grafana Pyroscope + `pyroscope-go` + `otel-profiling-go` collect continuous CPU, allocation, in-use memory, and goroutine profiles linked directly to Tempo spans (`Traces to Profiles`) and visualized in **LGTM - Performance Profiling**.
 
 ### Architecture
 
 ```
-                         ┌──────────────── Kubernetes (kind) ────────────────┐
- Browser ──► ingress ──► │ frontend (nginx) ──/api──► backend (Go) ──► IPFS  │
- lgtm.local   nginx      │                              │  │  │               │
- grafana.lgtm.local      │                  traces OTLP │  │  │ logs (stdout) │
- ipfs.lgtm.local         │                              ▼  │  ▼               │
-                         │  Alloy ──► Tempo        /metrics│ Alloy ──► Loki   │
-                         │                       Prometheus◄┘                 │
-                         │                  Grafana (Tempo + Loki + Prometheus)│
-                         └───────────────────────────────────────────────────┘
+                         ┌──────────────────── Kubernetes (kind) ────────────────────┐
+ Browser ──► ingress ──► │ frontend (nginx) ──/api──► backend (Go + wazero) ──► IPFS │
+ lgtm.local   nginx      │                              │    │    │    │         │   │
+ grafana.lgtm.local      │                       OTLP   │    │    │    │ pprof   │OTLP
+ ipfs.lgtm.local         │                       traces │    │    │    ▼         │   │
+                         │                              ▼    │    │ Pyroscope ◄──┼───┘
+                         │  Alloy ──────────────────► Tempo  │    │              │
+                         │   ▲ (pod logs)               │    │    ▼ (stdout)     │
+                         │   └──────────────────────────┼────┴──► Loki           │
+                         │  Prometheus (/metrics + k8s)◄┘                        │
+                         │  Grafana (Prometheus + Tempo + Loki + Pyroscope)      │
+                         └───────────────────────────────────────────────────────┘
 ```
 
 | Component | Role |
 |---|---|
-| `backend/` | Go API: compile, sandboxed run, IPFS upload, OpenTelemetry traces/metrics, JSON logs |
-| `frontend/` | React + Vite + Monaco, served by nginx (proxies `/api/`) |
-| `k8s/` | Manifests: IPFS, Tempo, Lokdi, Prometheus, Alloy, Grafana, app, ingress |
-| `dashboards/` | Grafana dashboards as ConfigMaps (provier, metrics, traces) |
-| `kind-config.yaml` | kind cluster with ports 80/443 mapped to the host |
+| `backend/` | Go API: compile, sandboxed WASI run, IPFS upload/sharing, OTel traces/metrics, Pyroscope profiles, JSON logs |
+| `frontend/` | React + Vite + Monaco (bundled locally), served by nginx (proxies `/api/` and `/ipfs/`) |
+| `k8s/` | Manifests: Namespace, IPFS, Tempo, Loki, Prometheus, `kube-state-metrics`, `node-exporter`, Pyroscope, Alloy, Grafana, app, ingress |
+| `dashboards/` | Grafana dashboards as ConfigMaps (provider, metrics, traces, kubernetes, profiling) |
+| `kind-config.yaml` | `kind` cluster mapping host ports `80`, `443`, and `4001` (TCP/UDP) |
 
 ## Instructions
 
 ### Prerequisites
 
-- Linux (or macOS) with **Docker** installed and running.
-- `curl`, `make`, and `sudo` rights (to add a line to `/etc/hosts`).
-- Ports **80** and **443** free on the host.
-- Internet access during the first run (tool downloads, image pulls, toolchains inside the backend image).
+- Linux (or macOS) with `curl`, `make`, and `sudo` rights (for `/etc/hosts`, and Docker installation on Linux if missing).
+- Ports **80**, **443**, and **4001** available on the host.
+- Internet access on the first run to pull container images and download `kind`, `kubectl`, and WASM toolchains inside the backend image build.
 
-`kind` and `kubectl` are installed automatically into `./bin` if they are not already on your `PATH`.
+`kind` and `kubectl` are installed automatically into `./bin` if not already on `PATH`.
 
 ### Run everything
 
@@ -70,14 +75,13 @@ trace, to the exact log lines. The whole infrastructure runs on a local Kubernet
 make up
 ```
 
-This installs the missing tools, creates the kind cluster, builds and loads the backend/frontend images, installs
-ingress-nginx, deploys the whole stack, and adds this line to `/etc/hosts`:
+This checks/installs dependencies, creates the `kind` cluster, builds and loads the backend and frontend images, installs `ingress-nginx`, deploys all manifests and dashboards, waits for every rollout, and adds this line to `/etc/hosts`:
 
 ```
 127.0.0.1 lgtm.local grafana.lgtm.local ipfs.lgtm.local
 ```
 
-The first run takes several minutes (the backend image downloads Rust, TinyGo and wasi-sdk).
+> The first run takes several minutes because the backend Dockerfile downloads Rust, TinyGo, `wasi-sdk`, and `python-3.12.0.wasm`.
 
 | Service | URL |
 |---|---|
@@ -85,114 +89,93 @@ The first run takes several minutes (the backend image downloads Rust, TinyGo an
 | Grafana | http://grafana.lgtm.local (user `admin`, password `admin`) |
 | IPFS gateway | http://ipfs.lgtm.local/ipfs/&lt;cid&gt; |
 
-> Use `http://` explicitly: there is no TLS configured and some browsers try HTTPS first.
+> Use `http://` explicitly: no TLS certificate is configured and some browsers upgrade to HTTPS automatically.
 
 ### Makefile targets
 
 | Target | Description |
 |---|---|
 | `make up` | Full setup: tools, cluster, images, ingress, deploy, hosts |
-| `make deploy` | (Re)apply the manifests in `k8s/` and `dashboards/` |
-| `make dashboards` | Re-apply the dashboards and restart Grafana to reload them |
-| `make restart` | Rebuild the app images, reload them into kind and restart the pods |
-| `make status` | Show pods, services and ingresses |
-| `make logs` | Follow the backend logs |
-| `make down` | Delete the cluster |
-| `make clean` | `down` + remove `./bin` |
+| `make deploy` | (Re)apply the manifests in `k8s/` and `dashboards/` and wait for rollouts |
+| `make dashboards` | Re-apply `dashboards/` and restart Grafana |
+| `make restart` | Rebuild app images, reload into `kind`, and restart `backend`/`frontend` |
+| `make status` | Show pods, services, and ingresses in namespace `lgtm` |
+| `make logs` | Follow `backend` logs |
+| `make down` | Delete the `kind` cluster |
+| `make clean` | Delete the cluster and remove `./bin` |
 
 Variables can be overridden, e.g. `make up CLUSTER=lgtm BACKEND_DIR=./backend`.
 
 ### Usage example
 
-1. Open http://lgtm.local, choose **C**, keep the example program and click **Run**.
-2. The result shows stdout, timings per stage, the **CID** and the trace ID.
-3. Open `http://ipfs.lgtm.local/ipfs/<cid>/output.txt` to read the stored output.
-4. Open Grafana → Dashboards → **LGTM** and watch the counters and graphs move.
-5. Run a program that fails (non-zero exit, divide by zero, infinite loop, compile error) and see it appear in
-   the failed-executions counter, the "failures by stage" panel and the error-traces table.
+1. Open http://lgtm.local, select **C** (or Go/Rust/C++/Python), and click **Run** (or press `Ctrl+Enter`).
+2. Inspect stdout, per-stage timings, the **IPFS CID**, and the **Trace ID** (with a direct link to Grafana Explore).
+3. Open `http://ipfs.lgtm.local/ipfs/<cid>/output.txt` (or test `https://inbrowser.link/ipfs/<cid>` from another network).
+4. Open Grafana → Dashboards → **LGTM** to inspect **Metrics**, **Traces**, **Kubernetes infrastructure**, and **Performance Profiling**.
+5. Test failure paths (compile error, panic/non-zero exit, infinite loop timeout, >10 KiB output flood, >10 MiB allocation, or scaling `ipfs` to 0 replicas) and observe the error counters, failed-stage bars, and error traces.
 
-### Observability
+### Observability & Correlation
 
-**Dashboard "Metrics"**: total, successful and failed executions (OpenTelemetry Metrics API → Prometheus),
-executions per minute by language, failures by stage, success rate, average time per stage.
-
-**Dashboard "Traces"**: execution duration over time (p50/p95/mean), mean and longest execution, slowest executions
-and failed executions tables (TraceQL), backend logs, time per stage.
-
-**Correlation**
-
-- Clicking an **exemplar** dot on a duration graph opens the corresponding trace in Tempo.
-- In a trace, **Logs for this span** opens the matching Loki logs (filtered on the trace ID).
-- A `trace_id` in a log line links back to its trace.
-- Root spans carry `run.language`, `run.code_hash` and `ipfs.cid` to identify the executed code; failed runs set the span status to error.
+- **Metrics**: `executions_total`, `executions_success_total`, `executions_failed_total`, and duration histograms via the OpenTelemetry Metrics API scraped in OpenMetrics format by Prometheus with exemplar storage enabled.
+- **Traces**: Root HTTP span (`otelgin`) → `compile.wasm` (for compiled languages) → `wasm.execute` → `ipfs.upload` → `ipfs.network_propagation` + Kubo OTLP spans.
+- **Correlation**:
+  - Click an **exemplar** dot on a duration graph to open the exact trace in Tempo.
+  - Inside a Tempo span, click **Logs for this span** to view matching Loki JSON logs, or **Profiles for this span** to open the Pyroscope flamegraph.
+  - Click a `TraceID` link inside Loki logs to jump back to Tempo.
 
 ### Troubleshooting
 
-- **`lgtm.local` does not resolve but `grafana.lgtm.local` does**: `.local` is reserved for mDNS and some systems
-  query it before `/etc/hosts`. In `/etc/nsswitch.conf`, make sure the `hosts:` line starts with `files`
-  (`hosts: files ...`). Check with `getent hosts lgtm.local`.
-- **Nginx 404 on `localhost`**: expected. Ingress rules match the host names above, not `localhost`.
-- **CID not reachable from public gateways**: the node runs behind NAT (cluster, VM, school/home network), so
-  other peers cannot dial it. The local gateway `ipfs.lgtm.local` always serves the content stored on the node.
-  For public availability, expose port 4001 on a host with a public IP or pin the CID to a remote pinning service.
-  Note that `ipfs.io` no longer serves plain HTTP requests (service-worker gateway only).
-- **A pod does not start**: `make status`, then `kubectl -n lgtm describe pod <name>`.
+- **`lgtm.local` does not resolve**: `.local` is reserved for mDNS on some systems. Ensure `/etc/nsswitch.conf` lists `files` before `mdns*` on the `hosts:` line, and verify with `getent hosts lgtm.local`.
+- **Nginx 404 on `localhost`**: Expected — Ingress routes match `lgtm.local`, `grafana.lgtm.local`, and `ipfs.lgtm.local` by `Host` header.
+- **CID not reachable from public gateways**: If the host/VM is behind NAT without public port `4001` forwarding or IPv6, external peers cannot dial the local Kubo node. Local gateway `ipfs.lgtm.local` always works; for public gateway verification during defense, expose port `4001` on a publicly reachable network (e.g., hotspot/VPS) or pin the CID remotely.
+- **Pod fails to start**: Run `make status` and `kubectl -n lgtm describe pod <name>`.
 
 ## Technical choices
 
-- **kind** for the cluster: runs in Docker, scriptable from a Makefile, no VM.
-- **wazero** as WASM runtime: pure Go, no CGO, supports memory limits and WASI.
-- **Prometheus** is used for the metrics role of the stack; it scrapes the backend's `/metrics` in OpenMetrics format
-  with exemplar storage enabled.
-- **Grafana Alloy** is the telemetry pipeline: it receives OTLP traces from the backend and forwards them to Tempo,
-  and ships pod logs to Loki through the Kubernetes API.
-- The IPFS **RPC API (port 5001) stays cluster-internal**; only the gateway (8080) is exposed through the ingress.
-- Python runs as a native `python3` subprocess inside the backend container (with timeout and output cap), unlike the
-  other languages, which run as WebAssembly modules.
+- **`kind` for local Kubernetes**: Runs Kubernetes control-plane nodes as Docker containers, avoiding nested-VM overhead when the entire project runs inside the evaluation virtual machine.
+- **`wazero` as WASI runtime**: Pure Go, zero CGO, supports `WithMemoryLimitPages`, `WithCloseOnContextDone`, compilation caching, and capability-based `wasi_snapshot_preview1` isolation (no host filesystem or socket capabilities granted).
+- **Sandboxed Python via WASI**: Python executes using a prebuilt CPython WASI module (`python-3.12.0.wasm`) inside `wazero` rather than as a native `python3` subprocess, preserving the same capability sandbox as compiled languages (with a 128 MiB memory ceiling for the interpreter runtime).
+- **Prometheus + OpenTelemetry Metrics**: Backend exposes OpenMetrics `/metrics` scraped by Prometheus with `--enable-feature=exemplar-storage` so `trace_id` exemplars attach directly to histogram buckets.
+- **Grafana Alloy**: Receives OTLP (gRPC `:4317` and HTTP `:4318`) traces from the backend and Kubo and ships pod logs to Loki via the Kubernetes API.
+- **Grafana Pyroscope**: Collects continuous pprof profiles and correlates spans via `otel-profiling-go`.
+- **IPFS security boundary**: The Kubo RPC API (`5001`) stays cluster-internal; only the read-only gateway (`8080`) is exposed through Ingress and swarm (`4001`) is mapped for peer connectivity.
 
 ## Resources
 
-**Kubernetes and tooling**
-
+**Kubernetes & Tooling**
 - [kind documentation](https://kind.sigs.k8s.io/)
 - [Kubernetes documentation](https://kubernetes.io/docs/home/)
 - [ingress-nginx documentation](https://kubernetes.github.io/ingress-nginx/)
 
-**Observability**
-
+**Observability & Profiling**
 - [OpenTelemetry — Go](https://opentelemetry.io/docs/languages/go/)
 - [Grafana Tempo](https://grafana.com/docs/tempo/latest/) and [TraceQL](https://grafana.com/docs/tempo/latest/traceql/)
 - [Grafana Loki](https://grafana.com/docs/loki/latest/)
 - [Prometheus](https://prometheus.io/docs/introduction/overview/) and [exemplar storage](https://prometheus.io/docs/prometheus/latest/feature_flags/#exemplars-storage)
 - [Grafana Alloy](https://grafana.com/docs/alloy/latest/)
+- [Grafana Pyroscope](https://grafana.com/docs/pyroscope/latest/) and [otel-profiling-go](https://github.com/grafana/otel-profiling-go)
 - [Grafana — exemplars](https://grafana.com/docs/grafana/latest/fundamentals/exemplars/) and [provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/)
 
 **IPFS**
-
 - [IPFS documentation](https://docs.ipfs.tech/)
 - [Kubo RPC API reference](https://docs.ipfs.tech/reference/kubo/rpc/)
 
-**WebAssembly and compilers**
-
+**WebAssembly & Compilers**
 - [wazero](https://wazero.io/)
 - [WASI SDK](https://github.com/WebAssembly/wasi-sdk)
 - [TinyGo](https://tinygo.org/docs/)
 - [Rust — WASI targets](https://doc.rust-lang.org/rustc/platform-support/wasm32-wasip1.html)
 
 **Application**
-
 - [Gin web framework](https://gin-gonic.com/docs/)
-- [React](https://react.dev/), [Vite](https://vite.dev/) and [Monaco editor](https://microsoft.github.io/monaco-editor/)
+- [React](https://react.dev/), [Vite](https://vite.dev/), and [Monaco editor](https://microsoft.github.io/monaco-editor/)
 
 ### Use of AI
 
-AI (Claude, by Anthropic) was used as an assistant during the project, for the following tasks:
+AI tools (Claude by Anthropic and Gemini) were used as an assistant during this project for the following tasks:
 
-- **Debugging**: reading a Go stack trace and identifying that the logger was never initialised (nil-pointer panic),
-  and finding that `recordExecutionMetrics` was never called.
-- **IPFS troubleshooting**: understanding why CIDs were not reachable from public gateways (NAT, relays, DHT client
-  mode) and how to test retrieval.
-- **Learning**: explaining the differences between kind, minikube and k3s, and suggesting test programs that fail at runtime.
+- **Debugging & auditing**: Diagnosing logger initialization and metric recording bugs, auditing the codebase against the subject requirements, and identifying sandbox limit, error-propagation, and git-hygiene issues.
+- **Instrumentation & integration**: Wiring Pyroscope continuous profiling (`pyroscope-go`, `otel-profiling-go`), Deep IPFS Kubo OTLP tracing configuration, and Kubernetes monitoring manifests/dashboards.
+- **Learning & verification**: Understanding `kind` vs. `minikube`/`k3s`, IPFS NAT/DHT propagation behavior, and creating test cases for failure stages.
 
-All AI-generated content was reviewed, tested and adapted by the project authors, who remain responsible for it.
-The application code of the backend and the frontend was written by the authors.
+All AI-assisted changes were reviewed, verified, and adapted by the project author, who remains fully responsible for the architecture and implementation.

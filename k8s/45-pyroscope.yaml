@@ -1,0 +1,45 @@
+# Grafana Pyroscope collects continuous CPU & memory profiles from the backend
+# and correlates them with OpenTelemetry spans via otel-profiling-go.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pyroscope
+  namespace: lgtm
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: pyroscope }
+  template:
+    metadata:
+      labels: { app: pyroscope }
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: pyroscope
+          image: grafana/pyroscope:1.11.0
+          args: ["server"]
+          ports:
+            - { name: http, containerPort: 4040 }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          readinessProbe:
+            httpGet: { path: /ready, port: 4040 }
+            initialDelaySeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits:   { memory: 512Mi }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pyroscope
+  namespace: lgtm
+spec:
+  selector: { app: pyroscope }
+  ports:
+    - { name: http, port: 4040, targetPort: 4040 }

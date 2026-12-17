@@ -28,6 +28,13 @@ data:
               matcherRegex: '"trace_id":"(\w+)"'
               url: '$${__value.raw}'
               datasourceUid: tempo
+      - name: Pyroscope
+        uid: pyroscope
+        type: grafana-pyroscope-datasource
+        access: proxy
+        url: http://pyroscope:4040
+        jsonData:
+          minStep: "15s"
       - name: Tempo
         uid: tempo
         type: tempo
@@ -44,6 +51,13 @@ data:
             query: '{namespace="lgtm"} |= "$${__trace.traceId}"'
           tracesToMetrics:
             datasourceUid: prometheus
+          tracesToProfiles:
+            datasourceUid: pyroscope
+            profileTypeId: "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
+            tags:
+              - key: service.name
+                value: service_name
+            customQuery: false
           nodeGraph:
             enabled: true
 ---
@@ -97,6 +111,7 @@ spec:
               - configMap: { name: dashboard-metrics }
               - configMap: { name: dashboard-traces }
               - configMap: { name: dashboard-kubernetes }
+              - configMap: { name: dashboard-profiling }
 ---
 apiVersion: v1
 kind: Service

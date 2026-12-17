@@ -16,10 +16,18 @@ spec:
       containers:
         - name: ipfs
           image: ipfs/kubo:v0.32.1
+          env:
+            - { name: OTEL_TRACES_EXPORTER,        value: "otlp" }
+            - { name: OTEL_EXPORTER_OTLP_PROTOCOL, value: "grpc" }
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://alloy:4317" }
+            - { name: OTEL_EXPORTER_OTLP_INSECURE, value: "true" }
+            - { name: OTEL_SERVICE_NAME,           value: "ipfs-kubo" }
+            - { name: OTEL_TRACES_SAMPLER,         value: "always_on" }
           ports:
-            - { name: swarm,   containerPort: 4001 }
-            - { name: api,     containerPort: 5001 }
-            - { name: gateway, containerPort: 8080 }
+            - { name: swarm-tcp, containerPort: 4001, hostPort: 4001, protocol: TCP }
+            - { name: swarm-udp, containerPort: 4001, hostPort: 4001, protocol: UDP }
+            - { name: api,       containerPort: 5001 }
+            - { name: gateway,   containerPort: 8080 }
           volumeMounts:
             - { name: data, mountPath: /data/ipfs }
           readinessProbe:
@@ -47,5 +55,7 @@ metadata:
 spec:
   selector: { app: ipfs }
   ports:
-    - { name: api,     port: 5001, targetPort: 5001 }
-    - { name: gateway, port: 8080, targetPort: 8080 }
+    - { name: swarm-tcp, port: 4001, targetPort: 4001, protocol: TCP }
+    - { name: swarm-udp, port: 4001, targetPort: 4001, protocol: UDP }
+    - { name: api,       port: 5001, targetPort: 5001 }
+    - { name: gateway,   port: 8080, targetPort: 8080 }

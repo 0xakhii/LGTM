@@ -9,12 +9,14 @@ const STAGE_TITLE: Record<Stage, string> = {
   timeout: 'Time limit reached',
   memory: 'Memory limit reached',
   output_limit: 'Output limit reached',
+  ipfs: 'IPFS upload failed',
 };
 
 const STAGE_HINT: Partial<Record<Stage, string>> = {
   timeout: `Programs can run for at most ${LIMITS.timeSec} seconds. Look for an endless loop or a blocking call.`,
   memory: `Programs can use at most ${LIMITS.memoryMb} MB of memory.`,
   output_limit: `Output is cut at ${LIMITS.outputKb} kB. Print less, or summarise.`,
+  ipfs: 'Your code executed, but uploading the result to IPFS failed. Check the IPFS service and trace.',
 };
 
 function traceUrl(traceId: string) {
@@ -63,8 +65,9 @@ function Timeline({ t }: { t: Timings }) {
 }
 
 function ShareCard({ cid }: { cid: string }) {
-  const url = `http://ipfs.lgtm.local/ipfs/${cid}`;
-  const publicUrl = `https://ipfs.io/ipfs/${cid}`;
+  const gateway = IPFS_GATEWAY.replace(/\/+$/, '');
+  const url = `${gateway}/ipfs/${cid}`;
+  const publicUrl = `https://inbrowser.link/ipfs/${cid}`;
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     if (await copyText(url)) {
@@ -81,7 +84,7 @@ function ShareCard({ cid }: { cid: string }) {
         <div style={{ marginTop: '6px', fontSize: '12px' }}>
           <span className="muted">Public gateway: </span>
           <a className="mono" href={publicUrl} target="_blank" rel="noreferrer" style={{ color: 'var(--muted)', textDecoration: 'underline' }}>
-            ipfs.io/ipfs/{cid}
+            inbrowser.link/ipfs/{cid}
           </a>
         </div>
       </div>

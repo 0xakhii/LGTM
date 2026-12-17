@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
@@ -20,9 +19,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	otelpyroscope "github.com/grafana/otel-profiling-go"
+	pyroscope "github.com/grafana/pyroscope-go"
 	promclient "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tetratelabs/wazero"
@@ -271,35 +274,79 @@ var compilers = map[string]compiler{
 	},
 }
 
-// ===================== Security limits =====================
+// ===================== Security limits & caches =====================
 
 const (
 	maxTimeout        = 5 * time.Second
 	maxCompileTimeout = 20 * time.Second
-	maxMemoryPages    = 2048      // 2048 × 64 KiB = 128 MiB
-	maxOutputBytes    = 10 * 1024 // 10 KiB
+	maxMemoryPages    = 160       // 160 × 64 KiB = 10 MiB (compiled WASM languages)
+	pythonMemoryPages = 2048      // 2048 × 64 KiB = 128 MiB (CPython WASI interpreter)
+	maxOutputBytes    = 10 * 1024 // 10 KiB combined stdout + stderr
+	maxCodeBytes      = 64 * 1024 // 64 KiB max request source code
 )
 
-// ===================== limitedWriter =====================
+var (
+	ipfsHTTPClient       = &http.Client{Timeout: 10 * time.Second}
+	wasmCompilationCache = wazero.NewCompilationCache()
+
+	pythonWASMOnce sync.Once
+	pythonWASMData []byte
+	pythonWASMErr  error
+)
+
+func loadPythonWASM() ([]byte, error) {
+	pythonWASMOnce.Do(func() {
+		b, err := os.ReadFile("/opt/wasm-runtimes/python.wasm")
+		if err != nil {
+			pythonWASMErr = fmt.Errorf("Python WASI runtime is not installed: %w", err)
+			return
+		}
+		if len(b) < 4 || string(b[:4]) != "\x00asm" {
+			pythonWASMErr = errors.New("invalid Python WASI runtime")
+			return
+		}
+		pythonWASMData = b
+	})
+	return pythonWASMData, pythonWASMErr
+}
+
+// ===================== sharedOutputBudget & limitedWriter =====================
+
+type sharedOutputBudget struct {
+	mu       sync.Mutex
+	limit    int
+	written  int
+	exceeded atomic.Bool
+	onExceed context.CancelFunc
+}
 
 type limitedWriter struct {
-	buf      bytes.Buffer
-	limit    int
-	exceeded bool
+	buf    bytes.Buffer
+	budget *sharedOutputBudget
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
-	remaining := w.limit - w.buf.Len()
+	w.budget.mu.Lock()
+	defer w.budget.mu.Unlock()
+
+	remaining := w.budget.limit - w.budget.written
 	if remaining <= 0 {
-		w.exceeded = true
+		if !w.budget.exceeded.Swap(true) && w.budget.onExceed != nil {
+			w.budget.onExceed()
+		}
 		return len(p), nil
 	}
 	if len(p) > remaining {
-		w.exceeded = true
 		w.buf.Write(p[:remaining])
+		w.budget.written += remaining
+		if !w.budget.exceeded.Swap(true) && w.budget.onExceed != nil {
+			w.budget.onExceed()
+		}
 		return len(p), nil
 	}
-	return w.buf.Write(p)
+	n, err := w.buf.Write(p)
+	w.budget.written += n
+	return n, err
 }
 
 // ===================== Correlated Logging =====================
@@ -389,6 +436,35 @@ func getOtelResource() *resource.Resource {
 	return res
 }
 
+func initProfiler() func() {
+	addr := os.Getenv("PYROSCOPE_SERVER_ADDRESS")
+	if addr == "" {
+		addr = "http://pyroscope:4040"
+	}
+	if addr == "disabled" {
+		return func() {}
+	}
+	p, err := pyroscope.Start(pyroscope.Config{
+		ApplicationName: "lgtm-backend",
+		ServerAddress:   addr,
+		ProfileTypes: []pyroscope.ProfileType{
+			pyroscope.ProfileCPU,
+			pyroscope.ProfileAllocObjects,
+			pyroscope.ProfileAllocSpace,
+			pyroscope.ProfileInuseObjects,
+			pyroscope.ProfileInuseSpace,
+			pyroscope.ProfileGoroutines,
+		},
+	})
+	if err != nil {
+		slogLogger.Warn("Pyroscope profiling init failed", slog.String("error", err.Error()))
+		return func() {}
+	}
+	return func() {
+		_ = p.Stop()
+	}
+}
+
 func initTracer(ctx context.Context) (func(), error) {
 	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 	if endpoint == "" {
@@ -409,9 +485,10 @@ func initTracer(ctx context.Context) (func(), error) {
 		sdktrace.WithBatcher(exporter),
 		sdktrace.WithResource(getOtelResource()),
 	)
-	otel.SetTracerProvider(tp)
+	wrappedTP := otelpyroscope.NewTracerProvider(tp)
+	otel.SetTracerProvider(wrappedTP)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	tracer = tp.Tracer("lgtm-backend")
+	tracer = wrappedTP.Tracer("lgtm-backend")
 
 	return func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -530,7 +607,7 @@ func recordExecutionMetrics(ctx context.Context, lang string, ok bool, stage str
 		executionDuration.Record(ctx, totalMs, metric.WithAttributes(langAttr, statusAttr, stageAttr))
 	}
 
-	if res.Timings.CompileMs != nil && *res.Timings.CompileMs > 0 {
+	if res.Timings.CompileMs != nil {
 		compileDuration.Record(ctx, *res.Timings.CompileMs, metric.WithAttributes(langAttr))
 	}
 	if res.Timings.RunMs > 0 {
@@ -539,7 +616,7 @@ func recordExecutionMetrics(ctx context.Context, lang string, ok bool, stage str
 	if res.Timings.IpfsMs > 0 {
 		ipfsDuration.Record(ctx, res.Timings.IpfsMs, metric.WithAttributes(langAttr))
 	}
-	if res.Timings.PropagationMs != nil && *res.Timings.PropagationMs > 0 {
+	if res.Timings.PropagationMs != nil {
 		propagationDuration.Record(ctx, *res.Timings.PropagationMs, metric.WithAttributes(langAttr))
 	}
 }
@@ -559,27 +636,34 @@ type wasmResult struct {
 // Security enforced by wazero + WASI:
 //   - No filesystem access  (no WithFSConfig)
 //   - No network access     (WASI has no socket API)
-//   - Memory capped at 10 MiB (WithMemoryLimitPages)
+//   - Memory capped at memoryPages * 64 KiB (WithMemoryLimitPages)
 //   - Time capped at 5 s    (context deadline + WithCloseOnContextDone)
-//   - Output capped at 10 KiB (limitedWriter)
-func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []byte, fsConfig wazero.FSConfig) wasmResult {
+//   - Output capped at 10 KiB combined stdout+stderr (sharedOutputBudget)
+func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []byte, fsConfig wazero.FSConfig, memoryPages uint32, onOutputExceed context.CancelFunc) wasmResult {
 	ctx, span := tracer.Start(ctx, "wasm.execute", trace.WithAttributes(
-		attribute.Int("wasm.memory_limit_pages", maxMemoryPages),
+		attribute.Int("wasm.memory_limit_pages", int(memoryPages)),
 		attribute.Int("wasm.output_limit_bytes", maxOutputBytes),
 	))
 	defer span.End()
 
+	logInfo(ctx, "Starting WASM execution",
+		slog.Int("memory_limit_pages", int(memoryPages)),
+		slog.Int("output_limit_bytes", maxOutputBytes),
+	)
+
 	cfg := wazero.NewRuntimeConfig().
+		WithCompilationCache(wasmCompilationCache).
 		WithCloseOnContextDone(true).
-		WithMemoryLimitPages(maxMemoryPages)
+		WithMemoryLimitPages(memoryPages)
 
 	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
 	defer rt.Close(context.Background())
 
 	wasi_snapshot_preview1.MustInstantiate(ctx, rt)
 
-	stdoutW := &limitedWriter{limit: maxOutputBytes}
-	stderrW := &limitedWriter{limit: maxOutputBytes}
+	budget := &sharedOutputBudget{limit: maxOutputBytes, onExceed: onOutputExceed}
+	stdoutW := &limitedWriter{budget: budget}
+	stderrW := &limitedWriter{budget: budget}
 
 	if len(args) == 0 {
 		args = []string{"module.wasm"}
@@ -605,6 +689,7 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		logError(ctx, "WASM module compilation failed", slog.String("error", err.Error()))
 		return wasmResult{err: err, exitCode: 1}
 	}
 
@@ -621,16 +706,30 @@ func executeWASM(ctx context.Context, wasmBytes []byte, args []string, stdin []b
 		}
 	}
 
-	exceeded := stdoutW.exceeded || stderrW.exceeded
+	exceeded := budget.exceeded.Load()
 	span.SetAttributes(
 		attribute.Int("wasm.exit_code", exitCode),
 		attribute.Bool("wasm.output_exceeded", exceeded),
 	)
-	if err != nil {
+	if exceeded {
+		span.SetStatus(codes.Error, "Output limit exceeded")
+		logWarn(ctx, "WASM execution stopped: output limit exceeded",
+			slog.Int("stdout_bytes", stdoutW.buf.Len()),
+			slog.Int("stderr_bytes", stderrW.buf.Len()),
+		)
+	} else if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-	} else if exceeded {
-		span.SetStatus(codes.Error, "Output limit exceeded")
+		logError(ctx, "WASM execution failed",
+			slog.Int("exit_code", exitCode),
+			slog.String("error", err.Error()),
+		)
+	} else {
+		logInfo(ctx, "WASM execution succeeded",
+			slog.Int("exit_code", exitCode),
+			slog.Int("stdout_bytes", stdoutW.buf.Len()),
+			slog.Int("stderr_bytes", stderrW.buf.Len()),
+		)
 	}
 
 	return wasmResult{
@@ -745,7 +844,7 @@ func uploadSnippetToIPFS(ctx context.Context, payload []byte) (string, error) {
 		return "", fmt.Errorf("ipfs: create snippet request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ipfsHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("ipfs: request failed: %w", err)
 	}
@@ -797,7 +896,7 @@ func storeSnippetInMFS(ctx context.Context, hash string, payload []byte) error {
 		return fmt.Errorf("ipfs: create MFS request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ipfsHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("ipfs: MFS write failed: %w", err)
 	}
@@ -838,7 +937,7 @@ func ipfsSnippetRequest(ctx context.Context, method, requestURL string, body io.
 	if err != nil {
 		return nil, fmt.Errorf("ipfs: create snippet request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ipfsHTTPClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errIPFSTimeout
@@ -944,7 +1043,7 @@ func uploadToIPFS(ctx context.Context, fileName, code, output string) (string, e
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ipfsHTTPClient.Do(req)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -1026,12 +1125,23 @@ func verifyIPFSPropagation(ctx context.Context, cid string) *float64 {
 	annReq, err := http.NewRequestWithContext(annCtx, "POST", announceURL, nil)
 	if err == nil {
 		otel.GetTextMapPropagator().Inject(annCtx, propagation.HeaderCarrier(annReq.Header))
-		annResp, annErr := http.DefaultClient.Do(annReq)
+		annResp, annErr := ipfsHTTPClient.Do(annReq)
 		if annErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(annResp.Body, 64*1024))
 			annResp.Body.Close()
-			span.SetAttributes(attribute.Bool("ipfs.dht_announced", true))
+			if annResp.StatusCode == http.StatusOK {
+				span.SetAttributes(attribute.Bool("ipfs.dht_announced", true))
+			} else {
+				span.SetAttributes(
+					attribute.Bool("ipfs.dht_announced", false),
+					attribute.Int("ipfs.dht_status_code", annResp.StatusCode),
+				)
+			}
 		} else {
-			span.SetAttributes(attribute.Bool("ipfs.dht_announced", false))
+			span.SetAttributes(
+				attribute.Bool("ipfs.dht_announced", false),
+				attribute.String("ipfs.dht_error", annErr.Error()),
+			)
 		}
 	}
 
@@ -1040,7 +1150,7 @@ func verifyIPFSPropagation(ctx context.Context, cid string) *float64 {
 	peersReq, err := http.NewRequestWithContext(annCtx, "POST", apiURL+"/api/v0/swarm/peers", nil)
 	if err == nil {
 		otel.GetTextMapPropagator().Inject(annCtx, propagation.HeaderCarrier(peersReq.Header))
-		if peersResp, err := http.DefaultClient.Do(peersReq); err == nil {
+		if peersResp, err := ipfsHTTPClient.Do(peersReq); err == nil {
 			var peersData struct {
 				Peers []interface{} `json:"Peers"`
 			}
@@ -1051,7 +1161,7 @@ func verifyIPFSPropagation(ctx context.Context, cid string) *float64 {
 		}
 	}
 
-	propMs := float64(time.Since(propStart).Milliseconds())
+	propMs := elapsedMs(propStart)
 	span.SetAttributes(
 		attribute.Float64("ipfs.propagation_ms", propMs),
 		attribute.Int("ipfs.swarm_peers", peerCount),
@@ -1084,6 +1194,11 @@ func runUserCode(c *gin.Context) {
 	comp, ok := compilers[req.Language]
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported language"})
+		return
+	}
+
+	if len([]byte(req.Code)) > maxCodeBytes {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "code exceeds 64 KB limit"})
 		return
 	}
 
@@ -1121,44 +1236,62 @@ func runUserCode(c *gin.Context) {
 			stage = "internal"
 		}
 		recordExecutionMetrics(ctx, req.Language, result.OK, stage,
-			float64(time.Since(start).Milliseconds()), result)
+			elapsedMs(start), result)
 	}()
+
+	failInternal := func(msg string, err error) {
+		if err != nil {
+			span.RecordError(err)
+			logError(ctx, msg, slog.String("error", err.Error()), slog.String("language", req.Language), slog.String("code_hash", codeHash))
+		} else {
+			logError(ctx, msg, slog.String("language", req.Language), slog.String("code_hash", codeHash))
+		}
+		span.SetStatus(codes.Error, msg)
+		result.OK = false
+		result.Error = &RunError{Stage: "internal", Message: msg}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": msg})
+	}
 
 	// ---- workspace ----
 	dir, err := os.MkdirTemp("", "lgtm-*")
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create workspace"})
+		failInternal("failed to create workspace", err)
 		return
 	}
 	defer os.RemoveAll(dir)
 
 	if err := os.WriteFile(filepath.Join(dir, comp.fileName), []byte(req.Code), 0644); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to write source"})
+		failInternal("failed to write source", err)
 		return
 	}
 
 	if comp.setup != nil {
 		if err := comp.setup(dir); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "setup failed"})
+			failInternal("setup failed", err)
 			return
 		}
 	}
 
 	compileCmd, extraEnv, err := comp.getCmd(dir)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		failInternal(err.Error(), err)
 		return
 	}
 
-	// ---- compile to WASM / verify syntax ----
-	compCtx, compSpan := tracer.Start(ctx, "compile.wasm", trace.WithAttributes(
-		attribute.String("compile.language", req.Language),
-		attribute.String("compile.target", "wasm32-wasi"),
-	))
-	compileStart := time.Now()
-	compTimeout, compCancel := context.WithTimeout(compCtx, maxCompileTimeout)
-
+	// ---- compile to WASM (skipped for interpreted Python) ----
 	if len(compileCmd) > 0 {
+		compCtx, compSpan := tracer.Start(ctx, "compile.wasm", trace.WithAttributes(
+			attribute.String("compile.language", req.Language),
+			attribute.String("compile.target", "wasm32-wasi"),
+		))
+		logInfo(compCtx, "Starting WASM compilation",
+			slog.String("language", req.Language),
+			slog.String("code_hash", codeHash),
+		)
+
+		compileStart := time.Now()
+		compTimeout, compCancel := context.WithTimeout(compCtx, maxCompileTimeout)
+
 		cmd := exec.CommandContext(compTimeout, compileCmd[0], compileCmd[1:]...)
 		cmd.Dir = dir
 		if len(extraEnv) > 0 {
@@ -1170,7 +1303,7 @@ func runUserCode(c *gin.Context) {
 
 		if err := cmd.Run(); err != nil {
 			compCancel()
-			compileMs := float64(time.Since(compileStart).Milliseconds())
+			compileMs := elapsedMs(compileStart)
 			result.Timings.CompileMs = &compileMs
 			errMsg := limitStr(compOutput.String(), maxOutputBytes)
 			if strings.TrimSpace(errMsg) == "" {
@@ -1193,46 +1326,56 @@ func runUserCode(c *gin.Context) {
 			}
 			compSpan.RecordError(err)
 			compSpan.SetStatus(codes.Error, errMsg)
+			compSpan.SetAttributes(attribute.Float64("compile.duration_ms", compileMs))
+			logError(compCtx, "WASM compilation failed",
+				slog.String("language", req.Language),
+				slog.String("code_hash", codeHash),
+				slog.String("stage", stage),
+				slog.String("error", errMsg),
+				slog.Float64("duration_ms", compileMs),
+			)
 			compSpan.End()
 
 			span.SetStatus(codes.Error, errMsg)
 			c.JSON(http.StatusOK, result)
 			return
 		}
+		compCancel()
+		compileMs := elapsedMs(compileStart)
+		result.Timings.CompileMs = &compileMs
+		compSpan.SetAttributes(attribute.Float64("compile.duration_ms", compileMs))
+		logInfo(compCtx, "WASM compilation succeeded",
+			slog.String("language", req.Language),
+			slog.String("code_hash", codeHash),
+			slog.Float64("duration_ms", compileMs),
+		)
+		compSpan.End()
 	}
-	compCancel()
-	compileMs := float64(time.Since(compileStart).Milliseconds())
-	result.Timings.CompileMs = &compileMs
-	compSpan.SetAttributes(attribute.Float64("compile.duration_ms", compileMs))
-	compSpan.End()
 
 	// ---- prepare or read compiled WASM ----
 	var wasmBytes []byte
 	var wasmArgs []string
 	var wasmStdin []byte
 	var fsCfg wazero.FSConfig
+	memoryPages := uint32(maxMemoryPages)
 
 	if req.Language == "python" {
-		b, err := os.ReadFile("/opt/wasm-runtimes/python.wasm")
+		b, err := loadPythonWASM()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Python WASI runtime is not installed"})
+			failInternal(err.Error(), err)
 			return
 		}
-		if len(b) < 4 || string(b[:4]) != "\x00asm" {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid Python WASI runtime"})
-			return
-		}
-
 		wasmBytes = b
 		wasmArgs = []string{"python", "-c", req.Code}
+		memoryPages = pythonMemoryPages
 	} else {
 		b, err := os.ReadFile(filepath.Join(dir, "module.wasm"))
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read compiled WASM module"})
+			failInternal("failed to read compiled WASM module", err)
 			return
 		}
 		if len(b) < 4 || string(b[:4]) != "\x00asm" {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid compiled WASM module"})
+			failInternal("invalid compiled WASM module", nil)
 			return
 		}
 
@@ -1245,26 +1388,26 @@ func runUserCode(c *gin.Context) {
 	runCtx, runCancel := context.WithTimeout(ctx, maxTimeout)
 	defer runCancel()
 
-	wr := executeWASM(runCtx, wasmBytes, wasmArgs, wasmStdin, fsCfg)
-	result.Timings.RunMs = float64(time.Since(runStart).Milliseconds())
+	wr := executeWASM(runCtx, wasmBytes, wasmArgs, wasmStdin, fsCfg, memoryPages, runCancel)
+	result.Timings.RunMs = elapsedMs(runStart)
 	result.Stdout = wr.stdout
 	result.Stderr = wr.stderr
 
 	switch {
-	case runCtx.Err() == context.DeadlineExceeded || (wr.err != nil && strings.Contains(wr.err.Error(), "context deadline exceeded")):
-		result.OK = false
-		result.ExitCode = -1
-		result.Error = &RunError{
-			Stage:   "timeout",
-			Message: "The program was stopped after 5 seconds.",
-		}
-
 	case wr.exceeded:
 		result.OK = false
 		result.ExitCode = -1
 		result.Error = &RunError{
 			Stage:   "output_limit",
 			Message: "Output exceeded the 10 KiB limit.",
+		}
+
+	case runCtx.Err() == context.DeadlineExceeded || (wr.err != nil && strings.Contains(wr.err.Error(), "context deadline exceeded")):
+		result.OK = false
+		result.ExitCode = -1
+		result.Error = &RunError{
+			Stage:   "timeout",
+			Message: "The program was stopped after 5 seconds.",
 		}
 
 	case wr.err != nil:
@@ -1291,19 +1434,43 @@ func runUserCode(c *gin.Context) {
 
 	if !result.OK {
 		errMsg := "execution failed"
-		if result.Error != nil && result.Error.Message != "" {
-			errMsg = result.Error.Message
+		errStage := "run"
+		if result.Error != nil {
+			if result.Error.Message != "" {
+				errMsg = result.Error.Message
+			}
+			if result.Error.Stage != "" {
+				errStage = result.Error.Stage
+			}
 		}
 		span.SetStatus(codes.Error, errMsg)
+		logError(ctx, "Code execution failed",
+			slog.String("language", req.Language),
+			slog.String("code_hash", codeHash),
+			slog.String("stage", errStage),
+			slog.String("error", errMsg),
+		)
 	}
 
 	// ---- IPFS upload on success ----
 	if result.OK {
 		ipfsStart := time.Now()
 		cid, err := uploadToIPFS(ctx, comp.fileName, req.Code, result.Stdout)
-		result.Timings.IpfsMs = float64(time.Since(ipfsStart).Milliseconds())
+		result.Timings.IpfsMs = elapsedMs(ipfsStart)
 		if err != nil {
-			log.Printf("WARNING: IPFS upload failed: %v\n", err)
+			errMsg := "IPFS upload failed: " + err.Error()
+			result.OK = false
+			result.Error = &RunError{
+				Stage:   "ipfs",
+				Message: errMsg,
+			}
+			span.RecordError(err)
+			span.SetStatus(codes.Error, errMsg)
+			logError(ctx, "IPFS upload failed",
+				slog.String("language", req.Language),
+				slog.String("code_hash", codeHash),
+				slog.String("error", err.Error()),
+			)
 		} else {
 			result.CID = cid
 			span.SetAttributes(attribute.String("ipfs.cid", cid))
@@ -1316,6 +1483,10 @@ func runUserCode(c *gin.Context) {
 }
 
 // ===================== Helpers =====================
+
+func elapsedMs(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000.0
+}
 
 func getExitCode(err error) int {
 	if exitErr, ok := err.(*exec.ExitError); ok {
@@ -1367,9 +1538,11 @@ func parseErrorLine(msg, fileName string) *int {
 func main() {
 	ctx := context.Background()
 	initLogger()
+	stopProfiler := initProfiler()
+	defer stopProfiler()
 	shutdown, err := initTracer(ctx)
 	if err != nil {
-		log.Printf("WARNING: OpenTelemetry init failed: %v (tracing disabled)\n", err)
+		slogLogger.Warn("OpenTelemetry init failed (tracing disabled)", slog.String("error", err.Error()))
 	} else {
 		defer shutdown()
 	}
@@ -1377,7 +1550,7 @@ func main() {
 		tracer = otel.Tracer("lgtm-backend")
 	}
 	if err := initMetrics(); err != nil {
-		log.Printf("WARNING: Metrics init failed")
+		slogLogger.Warn("Metrics init failed", slog.String("error", err.Error()))
 	}
 
 	router := gin.New()

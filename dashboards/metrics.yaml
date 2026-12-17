@@ -537,6 +537,16 @@ data:
               "legendFormat": "ipfs upload",
               "refId": "C",
               "editorMode": "code"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "sum(rate(ipfs_propagation_duration_ms_sum[$__rate_interval])) / sum(rate(ipfs_propagation_duration_ms_count[$__rate_interval]))",
+              "legendFormat": "ipfs propagation",
+              "refId": "D",
+              "editorMode": "code"
             }
           ],
           "fieldConfig": {

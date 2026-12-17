@@ -16,3 +16,9 @@ nodes:
       - containerPort: 443
         hostPort: 443
         protocol: TCP
+      - containerPort: 4001
+        hostPort: 4001
+        protocol: TCP
+      - containerPort: 4001
+        hostPort: 4001
+        protocol: UDP

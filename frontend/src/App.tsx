@@ -28,7 +28,7 @@ function Toast({ toast, onClose }: { toast: Toast | null; onClose: () => void })
   );
 }
 
-function ShareView({ snippet }: { snippet: SharedSnippet }) {
+function ShareView({ snippet, onOpenInPlayground }: { snippet: SharedSnippet; onOpenInPlayground: () => void }) {
   const [copied, setCopied] = useState(false);
   const lines = snippet.code.split('\n');
 
@@ -49,7 +49,7 @@ function ShareView({ snippet }: { snippet: SharedSnippet }) {
         </div>
         <div className="actions">
           <button className="ghost" onClick={copy}>{copied ? 'Copied' : 'Copy code'}</button>
-          <a className="run share-open" href={window.location.pathname}>Open in playground</a>
+          <button type="button" className="run share-open" onClick={onOpenInPlayground}>Open in playground</button>
         </div>
       </header>
 
@@ -72,7 +72,7 @@ function ShareView({ snippet }: { snippet: SharedSnippet }) {
 }
 
 export default function App() {
-  const [shareCid] = useState(() => readSharedCid());
+  const [shareCid, setShareCid] = useState(() => readSharedCid());
   const [sharedSnippet, setSharedSnippet] = useState<SharedSnippet | null>(null);
   const [shareLoadError, setShareLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -212,9 +212,14 @@ export default function App() {
     if (navigator.share) {
       try {
         await navigator.share({ title: `${lang.label} snippet`, text: 'Shared from LGTM', url });
+        setShareLabel('Shared');
+        window.setTimeout(() => setShareLabel('Share'), 1600);
         return;
       } catch (e) {
-        if ((e as Error).name === 'AbortError') return;
+        if ((e as Error).name === 'AbortError') {
+          setShareLabel('Share');
+          return;
+        }
         showToast('Sharing unavailable', (e as Error).message);
       }
     }
@@ -227,10 +232,19 @@ export default function App() {
     }
   };
 
+  const openSharedInPlayground = () => {
+    if (sharedSnippet) {
+      setLangId(sharedSnippet.language);
+      setDrafts((d) => ({ ...d, [sharedSnippet.language]: sharedSnippet.code }));
+    }
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    setShareCid(null);
+  };
+
   if (shareCid) {
     if (shareLoadError) return <><Toast toast={toast} onClose={() => setToast(null)} /><div className="share-page"><main className="share-surface"><div className="error flat"><h3>Couldn’t load shared snippet</h3><p>{shareLoadError}</p></div></main></div></>;
     if (!sharedSnippet) return <div className="share-page"><main className="share-surface"><div className="spinner" aria-label="Loading shared snippet" /></main></div>;
-    return <ShareView snippet={sharedSnippet} />;
+    return <ShareView snippet={sharedSnippet} onOpenInPlayground={openSharedInPlayground} />;
   }
 
   const running = status === 'running';
